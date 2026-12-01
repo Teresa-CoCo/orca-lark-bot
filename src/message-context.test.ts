@@ -319,25 +319,13 @@ test('FeishuDirectTransport getMessage / sendCard call the IM v1 REST endpoints 
   await assert.rejects(transport.getMessage('om_1'), /230027/)
 })
 
-test('FeishuNodeSdkTransport getMessage / sendCard map to im.message.get / create and throw on business errors', async () => {
-  const calls: Array<{ op: string; req: unknown }> = []
-  let getRes: unknown = {}
-  let createRes: unknown = {}
+test('FeishuNodeSdkTransport getMessage / sendCard map to bounded IM v1 requests and throw on business errors', async () => {
+  const calls: Array<Record<string, unknown>> = []
+  let res: unknown = {}
   class FakeClient {
-    im = {
-      message: {
-        reply: async () => ({}),
-        patch: async () => ({}),
-        get: async (req: unknown) => {
-          calls.push({ op: 'get', req })
-          return getRes
-        },
-        create: async (req: unknown) => {
-          calls.push({ op: 'create', req })
-          return createRes
-        }
-      },
-      messageReaction: { create: async () => ({}), delete: async () => ({}) }
+    request = async (req: Record<string, unknown>) => {
+      calls.push(req)
+      return res
     }
   }
   const sdk = { Client: FakeClient, WSClient: class {}, EventDispatcher: class {} }
@@ -346,19 +334,22 @@ test('FeishuNodeSdkTransport getMessage / sendCard map to im.message.get / creat
     { appId: 'cli_x', appSecret: 's', domain: 'https://open.feishu.cn' }
   )
 
-  getRes = { code: 0, data: { items: [{ message_id: 'om_q', msg_type: 'text', body: { content: text('hi') } }] } }
+  res = { code: 0, data: { items: [{ message_id: 'om_q', msg_type: 'text', body: { content: text('hi') } }] } }
   const items = await transport.getMessage('om_q')
   assert.equal(items[0].messageId, 'om_q')
-  assert.deepEqual(calls.at(-1), { op: 'get', req: { path: { message_id: 'om_q' } } })
+  assert.deepEqual(calls.at(-1), { method: 'GET', url: '/open-apis/im/v1/messages/om_q', signal: undefined, timeout: 10_000 })
 
-  createRes = { code: 0, data: { message_id: 'om_dm' } }
+  res = { code: 0, data: { message_id: 'om_dm' } }
   const sent = await transport.sendCard({ target: { receiveIdType: 'chat_id', receiveId: 'oc_dm' }, card: { b: 2 } })
   assert.equal(sent.messageId, 'om_dm')
   assert.deepEqual(calls.at(-1), {
-    op: 'create',
-    req: { params: { receive_id_type: 'chat_id' }, data: { receive_id: 'oc_dm', msg_type: 'interactive', content: '{"b":2}' } }
+    method: 'POST',
+    url: '/open-apis/im/v1/messages',
+    params: { receive_id_type: 'chat_id' },
+    data: { receive_id: 'oc_dm', msg_type: 'interactive', content: '{"b":2}' },
+    timeout: 10_000
   })
 
-  getRes = { code: 230027, msg: 'no permission' }
+  res = { code: 230027, msg: 'no permission' }
   await assert.rejects(transport.getMessage('om_q'), /230027/)
 })

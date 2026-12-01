@@ -6,6 +6,8 @@ import { truncateRunes } from './message-content'
  * 30 KB on send / reply / patch; the margin covers request envelope differences.
  */
 export const MAX_CARD_BYTES = 28 * 1024
+/** Display cap for the (user-configurable) bot name on cards. */
+export const MAX_BOT_NAME_RUNES = 64
 const encoder = new TextEncoder()
 
 /** UTF-8 byte length of the JSON-serialized value. */
@@ -129,7 +131,10 @@ export function buildNoticeCard(text: string, source: { chatId: string; domain: 
 /**
  * Builds a Feishu Interactive Card (JSON 2.0) for each stage of the Bot request lifecycle.
  */
-export function buildStageCard(params: BuildProgressCardParams): Record<string, unknown> {
+export function buildStageCard(input: BuildProgressCardParams): Record<string, unknown> {
+  // Bound configurable metadata before fitting the body: the bot name repeats in header,
+  // footer and text, and must not be able to exhaust the card byte budget on its own.
+  const params = { ...input, botName: truncate(input.botName, MAX_BOT_NAME_RUNES) }
   const meta = STAGE_META[params.stage]
   let mainText: string
 

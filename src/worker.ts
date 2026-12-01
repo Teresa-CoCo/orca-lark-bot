@@ -433,9 +433,9 @@ export class BridgeWorkerController {
       this.engine.emitSnapshot()
 
       await transport.start(
-        async (msg) => {
-          await this.engine.handleIncomingMessage(msg)
-        },
+        // Resolves after durable acceptance (Phase 1) so the transport can ACK; `completion`
+        // carries the asynchronous Phase 2.
+        (msg) => this.engine.acceptIncomingMessage(msg),
         (status) => {
           if (this.transport === transport) this.applyTransportStatus(status)
         }
@@ -466,6 +466,13 @@ export class BridgeWorkerController {
   private applyTransportStatus(status: LarkTransportStatus): void {
     const prev = this.transportStatus
     this.transportStatus = status
+    // Any recovery into `connected` (incl. transport-managed reconnects, not only an explicit
+    // `transport.start()`) retries terminal results that could not be delivered while offline.
+    if (prev.state !== 'connected' && status.state === 'connected' && !this.stopped) {
+      void this.engine.flushPendingDeliveries().catch((err) => {
+        this.orca.log(`pending delivery flush failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
+    }
     const significant =
       prev.state !== status.state ||
       prev.error !== status.error ||

@@ -11,7 +11,10 @@ import type {
   LarkTransport,
   LarkTransportStatus
 } from './types'
-import { fallbackReplyUuid } from './types'
+import { FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid } from './types'
+
+/** Startup identity lookup is bounded tighter so it cannot hold up the WebSocket. */
+const BOT_INFO_TIMEOUT_MS = 5_000
 
 interface SdkResponse<T> {
   code?: number
@@ -19,12 +22,23 @@ interface SdkResponse<T> {
   data?: T
 }
 
-/** The SDK may resolve (not throw) on business errors; surface them like the direct transport. */
-function unwrapSdk<T>(res: SdkResponse<T> | undefined, label: string): T {
-  if (typeof res?.code === 'number' && res.code !== 0) {
-    throw new Error(`Feishu node-sdk ${label} failed (code=${res.code}): ${res.msg ?? 'unknown'}`)
+/**
+ * Accepts only a Feishu JSON envelope with numeric `code === 0`. The SDK may resolve (not throw)
+ * on business errors, and a proxy / gateway can answer HTTP 200 with an HTML or empty body: none
+ * of those may count as a confirmed send / patch.
+ */
+function assertSdkOk<T>(res: unknown, label: string): SdkResponse<T> & Record<string, unknown> {
+  if (typeof res !== 'object' || res === null || Array.isArray(res)) {
+    throw new Error(`Feishu node-sdk ${label} returned a non-JSON response`)
   }
-  return (res?.data ?? {}) as T
+  const envelope = res as SdkResponse<T> & Record<string, unknown>
+  if (typeof envelope.code !== 'number') {
+    throw new Error(`Feishu node-sdk ${label} returned no response code`)
+  }
+  if (envelope.code !== 0) {
+    throw new Error(`Feishu node-sdk ${label} failed (code=${envelope.code}): ${envelope.msg ?? 'unknown'}`)
+  }
+  return envelope
 }
 
 type SdkLogFn = (...args: unknown[]) => void
@@ -71,39 +85,33 @@ interface SdkClientOptions {
   logger?: SdkLogger
 }
 
+/** Axios request config accepted by the SDK's generic `Client.request` (adds the tenant token). */
+interface SdkRequest {
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE'
+  url: string
+  params?: Record<string, string>
+  data?: Record<string, unknown>
+  timeout: number
+  signal?: AbortSignal
+}
+
+interface SdkWsClientOptions extends SdkClientOptions {
+  onReady?: () => void
+  onReconnecting?: () => void
+  onReconnected?: () => void
+  onError?: (err: Error) => void
+}
+
 interface LarkNodeSdkModule {
   Domain?: { Feishu?: string; Lark?: string }
   Client: new (opts: SdkClientOptions) => {
-    /** Generic OpenAPI request (used for `GET /open-apis/bot/v3/info`). */
-    request?(req: { method: string; url: string }): Promise<unknown>
-    im: {
-      message: {
-        reply(req: {
-          path: { message_id: string }
-          data: { msg_type: string; content: string; reply_in_thread?: boolean; uuid?: string }
-        }): Promise<SdkResponse<{ message_id?: string; thread_id?: string }>>
-        patch(req: {
-          path: { message_id: string }
-          data: { content: string }
-        }): Promise<SdkResponse<unknown> | undefined>
-        get(req: { path: { message_id: string } }): Promise<SdkResponse<{ items?: unknown }>>
-        create(req: {
-          params: { receive_id_type: string }
-          data: { receive_id: string; msg_type: string; content: string; uuid?: string }
-        }): Promise<SdkResponse<{ message_id?: string }>>
-      }
-      messageReaction: {
-        create(req: {
-          path: { message_id: string }
-          data: { reaction_type: { emoji_type: string } }
-        }): Promise<{ data?: { reaction_id?: string } }>
-        delete(req: {
-          path: { message_id: string; reaction_id: string }
-        }): Promise<unknown>
-      }
-    }
+    /**
+     * Generic OpenAPI request. Every call goes through it because, unlike the typed `im.*`
+     * helpers, it forwards Axios `timeout` / `signal` (the SDK's Axios default timeout is 0).
+     */
+    request(req: SdkRequest): Promise<unknown>
   }
-  WSClient?: new (opts: SdkClientOptions) => {
+  WSClient?: new (opts: SdkWsClientOptions) => {
     start(opts: { eventDispatcher: unknown }): Promise<void>
     close?(): Promise<void> | void
   }
@@ -173,23 +181,28 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     this.onStatus?.(this.getStatus())
   }
 
+  /** One bounded OpenAPI call: deadline on the socket itself, strict envelope check. */
+  private async call<T>(
+    label: string,
+    req: Omit<SdkRequest, 'timeout'> & { timeout?: number }
+  ): Promise<SdkResponse<T> & Record<string, unknown>> {
+    const res = await this.client.request({ ...req, timeout: req.timeout ?? FEISHU_HTTP_TIMEOUT_MS })
+    return assertSdkOk<T>(res, label)
+  }
+
+  private messagePath(messageId: string, suffix = ''): string {
+    return `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}${suffix}`
+  }
+
   /** `GET /open-apis/bot/v3/info` so group routing can require a verified @bot mention. */
   private async fetchBotInfo(): Promise<void> {
-    if (typeof this.client.request !== 'function') {
-      this.log('node-sdk bot info unavailable (client.request missing): @bot routing disabled')
-      return
-    }
     try {
-      const res = (await this.client.request({ method: 'GET', url: '/open-apis/bot/v3/info' })) as {
-        code?: number
-        msg?: string
-        bot?: { open_id?: string; app_name?: string }
-        data?: { bot?: { open_id?: string; app_name?: string } }
-      }
-      if (typeof res?.code === 'number' && res.code !== 0) {
-        throw new Error(`code=${res.code}: ${res.msg ?? 'unknown'}`)
-      }
-      const bot = res?.bot ?? res?.data?.bot
+      const res = await this.call<{ bot?: { open_id?: string; app_name?: string } }>('bot/v3/info', {
+        method: 'GET',
+        url: '/open-apis/bot/v3/info',
+        timeout: BOT_INFO_TIMEOUT_MS
+      })
+      const bot = (res.bot as { open_id?: string; app_name?: string } | undefined) ?? res.data?.bot
       this.status = { ...this.status, botOpenId: bot?.open_id, botName: bot?.app_name }
     } catch (err) {
       this.log(`node-sdk bot info warning: ${err instanceof Error ? err.message : String(err)}`)
@@ -202,6 +215,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       throw new Error('@larksuiteoapi/node-sdk WSClient / EventDispatcher unavailable')
     }
     this.setStatus({ state: 'connecting', since: Date.now(), error: undefined })
+    // Bounded (BOT_INFO_TIMEOUT_MS): a stalled identity lookup delays the socket by at most 5 s.
     await this.fetchBotInfo()
 
     const dispatcher = new this.sdk.EventDispatcher({ logger: this.logger }).register({
@@ -245,13 +259,13 @@ export class FeishuNodeSdkTransport implements LarkTransport {
           createTimeMs: Number(msg.create_time ?? Date.now()) || Date.now()
         }
         this.setStatus({ lastEventAt: Date.now() })
-        // The SDK ACKs the websocket event only after this handler returns, and Feishu redelivers
-        // after 3s: hand off to the bridge without awaiting card sends / lookups / dispatch.
-        void Promise.resolve()
-          .then(() => onMessage(incoming))
-          .catch((err) => {
-            this.log(`node-sdk message handler error: ${err instanceof Error ? err.message : String(err)}`)
-          })
+        // The SDK ACKs when this handler settles (a rejection ACKs 500, so Feishu redelivers).
+        // Await only the bridge's fast, local, durable acceptance (Phase 1); Feishu sends,
+        // lookups and webhook dispatch (Phase 2) continue after the ACK.
+        const accepted = await onMessage(incoming)
+        void accepted?.completion?.catch((err: unknown) => {
+          this.log(`node-sdk message processing error: ${err instanceof Error ? err.message : String(err)}`)
+        })
       }
     })
 
@@ -259,7 +273,12 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       appId: this.appId,
       appSecret: this.appSecret,
       domain: this.domain,
-      logger: this.logger
+      logger: this.logger,
+      // SDK-managed reconnects surface as state transitions, so the worker can flush pending
+      // terminal deliveries when the connection actually recovers.
+      onReconnecting: () => this.setStatus({ state: 'connecting', since: Date.now() }),
+      onReconnected: () => this.setStatus({ state: 'connected', since: Date.now(), error: undefined }),
+      onError: (err: Error) => this.setStatus({ state: 'error', since: Date.now(), error: err.message })
     })
     await this.wsClient.start({ eventDispatcher: dispatcher })
     this.setStatus({ state: 'connected', since: Date.now(), error: undefined })
@@ -275,8 +294,9 @@ export class FeishuNodeSdkTransport implements LarkTransport {
 
   async addReaction(messageId: string, emojiType: string): Promise<string | null> {
     try {
-      const res = await this.client.im.messageReaction.create({
-        path: { message_id: messageId },
+      const res = await this.call<{ reaction_id?: string }>('im.messageReaction.create', {
+        method: 'POST',
+        url: this.messagePath(messageId, '/reactions'),
         data: { reaction_type: { emoji_type: emojiType } }
       })
       return res.data?.reaction_id ?? null
@@ -288,8 +308,9 @@ export class FeishuNodeSdkTransport implements LarkTransport {
 
   async deleteReaction(messageId: string, reactionId: string): Promise<void> {
     try {
-      await this.client.im.messageReaction.delete({
-        path: { message_id: messageId, reaction_id: reactionId }
+      await this.call('im.messageReaction.delete', {
+        method: 'DELETE',
+        url: this.messagePath(messageId, `/reactions/${encodeURIComponent(reactionId)}`)
       })
     } catch (err) {
       this.log(`node-sdk deleteReaction warning: ${err instanceof Error ? err.message : String(err)}`)
@@ -304,8 +325,9 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     uuid?: string
   }): Promise<LarkReplyResult> {
     const attempt = async (inThread: boolean, uuid?: string): Promise<LarkReplyResult> => {
-      const res = await this.client.im.message.reply({
-        path: { message_id: params.messageId },
+      const res = await this.call<{ message_id?: string; thread_id?: string }>('im.message.reply', {
+        method: 'POST',
+        url: this.messagePath(params.messageId, '/reply'),
         data: {
           msg_type: params.msgType,
           content: params.content,
@@ -313,7 +335,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
           ...(uuid ? { uuid } : {})
         }
       })
-      const data = unwrapSdk(res, 'im.message.reply')
+      const data = res.data ?? {}
       if (!data.message_id) throw new Error('Feishu node-sdk im.message.reply returned no message_id')
       return {
         messageId: data.message_id,
@@ -346,11 +368,11 @@ export class FeishuNodeSdkTransport implements LarkTransport {
   }
 
   async patchCard(messageId: string, card: Record<string, unknown>): Promise<void> {
-    const res = await this.client.im.message.patch({
-      path: { message_id: messageId },
+    await this.call('im.message.patch', {
+      method: 'PATCH',
+      url: this.messagePath(messageId),
       data: { content: JSON.stringify(card) }
     })
-    unwrapSdk(res, 'im.message.patch')
   }
 
   async replyText(params: {
@@ -369,10 +391,14 @@ export class FeishuNodeSdkTransport implements LarkTransport {
   }
 
   async getMessage(messageId: string, signal?: AbortSignal): Promise<LarkMessageItem[]> {
-    // The SDK call is not cancellable; at least never start a lookup after the deadline.
     signal?.throwIfAborted()
-    const res = await this.client.im.message.get({ path: { message_id: messageId } })
-    return parseRawMessageItems(unwrapSdk(res, 'im.message.get').items)
+    // `signal` aborts the actual socket at the context deadline; `timeout` bounds it regardless.
+    const res = await this.call<{ items?: unknown }>('im.message.get', {
+      method: 'GET',
+      url: this.messagePath(messageId),
+      signal
+    })
+    return parseRawMessageItems(res.data?.items)
   }
 
   async sendCard(params: {
@@ -380,7 +406,9 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     card: Record<string, unknown>
     uuid?: string
   }): Promise<{ messageId: string }> {
-    const res = await this.client.im.message.create({
+    const res = await this.call<{ message_id?: string }>('im.message.create', {
+      method: 'POST',
+      url: '/open-apis/im/v1/messages',
       params: { receive_id_type: params.target.receiveIdType },
       data: {
         receive_id: params.target.receiveId,
@@ -389,7 +417,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
         ...(params.uuid ? { uuid: params.uuid } : {})
       }
     })
-    const messageId = unwrapSdk(res, 'im.message.create').message_id
+    const messageId = res.data?.message_id
     if (!messageId) throw new Error('Feishu node-sdk im.message.create returned no message_id')
     return { messageId }
   }

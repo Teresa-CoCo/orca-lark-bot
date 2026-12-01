@@ -72,7 +72,18 @@ export function fallbackReplyUuid(uuid: string | undefined): string | undefined 
   return uuid ? `${uuid.slice(0, 47)}-fb` : undefined
 }
 
-export type LarkMessageHandler = (msg: LarkIncomingMessage) => void | Promise<void>
+/** Default deadline for one Feishu HTTP operation (auth, send, patch, lookup, bot info). */
+export const FEISHU_HTTP_TIMEOUT_MS = 10_000
+
+/**
+ * Resolves once the event is durably accepted (Phase 1: guard, dedupe claim, request record; no
+ * network I/O). Transports ACK the event only after that, and a rejection means "not accepted,
+ * let Feishu redeliver". `completion` is the asynchronous Phase 2 (Feishu sends, context lookup,
+ * Bot dispatch), which must not delay the ACK.
+ */
+export type LarkMessageHandler = (
+  msg: LarkIncomingMessage
+) => void | Promise<void | { completion?: Promise<unknown> }>
 export type LarkStatusHandler = (status: LarkTransportStatus) => void
 
 export interface LarkTransport {

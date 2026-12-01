@@ -22,6 +22,9 @@ import {
   type RequestSummary
 } from './types'
 
+/** Retry delay when persisting a timeout outcome failed. */
+const TIMEOUT_RETRY_MS = 30_000
+
 export interface BridgeEngineOptions {
   store: BridgeStore
   getSettings: () => BridgeSettings
@@ -44,6 +47,12 @@ function displaySenderName(name: string | undefined): string {
   const clean = name?.trim()
   if (!clean || /^o[nuc]_[A-Za-z0-9]/.test(clean)) return 'Owner'
   return clean
+}
+
+export interface IncomingResult {
+  handled: boolean
+  reason?: string
+  requestId?: string
 }
 
 function summarize(text: string, maxLen: number): string {
@@ -76,6 +85,12 @@ export class BridgeEngine {
   private guardChain: Promise<unknown> = Promise.resolve()
   /** Per-request mutation queues: state transitions + card updates of one request never interleave. */
   private readonly requestChains = new Map<string, Promise<unknown>>()
+  /**
+   * Requests this process is still preparing (initial card, context lookup, webhook dispatch).
+   * They cannot be timed out before dispatch; after a restart the set is empty, so genuinely
+   * orphaned `received` records are still recovered by `initialize()` / sweeps.
+   */
+  private readonly preparingRequestIds = new Set<string>()
 
   constructor(options: BridgeEngineOptions) {
     this.store = options.store
@@ -126,7 +141,11 @@ export class BridgeEngine {
     const bounded = Math.max(10, delayMs)
     const timer = setTimeout(() => {
       this.timers.delete(requestId)
-      void this.handleTimeout(requestId)
+      void this.handleTimeout(requestId).catch((err) => {
+        // The timeout outcome was not persisted (e.g. storage error): keep the request retryable.
+        this.log(`timeout handling failed for ${requestId}, retrying: ${errText(err)}`)
+        if (!this.timers.has(requestId)) this.scheduleTimeout(requestId, TIMEOUT_RETRY_MS)
+      })
     }, bounded)
     const maybeUnref = timer as unknown as { unref?: () => void }
     maybeUnref.unref?.()
@@ -141,13 +160,16 @@ export class BridgeEngine {
       botRoutes: settings.botRoutes
     })
     const requests = this.store.listRequests(50)
+    // A P2P chat id identifies the Owner's private chat: the panel gets a masked copy (the store,
+    // transport and webhook routing keep the real ids).
+    const publicChatId = (r: BridgeRequestRecord) => (r.chatType === 'p2p' ? maskFeishuId(r.chatId) ?? '' : r.chatId)
     const recentRequests: RequestSummary[] = requests.map((r) => ({
       requestId: r.requestId,
       messageId: r.messageId,
-      chatId: r.chatId,
+      chatId: publicChatId(r),
       chatType: r.chatType,
       threadId: r.threadId,
-      conversationKey: r.conversationKey,
+      conversationKey: r.chatType === 'p2p' && r.chatId ? r.conversationKey.split(r.chatId).join(publicChatId(r)) : r.conversationKey,
       targetBot: r.targetBot,
       senderName: displaySenderName(r.senderName),
       status: r.status,
@@ -230,16 +252,21 @@ export class BridgeEngine {
     this.emitSnapshot()
   }
 
+  /** Full pipeline for one Feishu event: durable acceptance (Phase 1), then processing (Phase 2). */
+  async handleIncomingMessage(msg: LarkIncomingMessage): Promise<IncomingResult> {
+    const accepted = await this.acceptIncomingMessage(msg)
+    return accepted.completion
+  }
+
   /**
-   * Entry point for every incoming Feishu `im.message.receive_v1` event.
-   * Deduplicates by `message_id`, enforces DM pairing / owner allowlist / group opt-in rules,
-   * persists conversation binding, sends initial reaction & progress card, and dispatches to Bot.
+   * Phase 1 for every incoming Feishu `im.message.receive_v1` event, awaited before the transport ACKs
+   * it: guard evaluation (DM pairing / owner allowlist / group rules), the persistent `message_id`
+   * claim, owner-state transitions and the initial request record. Local storage only, no network
+   * I/O. Rejects when a durable write fails (rolling back the claim), so Feishu redelivers.
+   *
+   * `completion` is Phase 2: Feishu replies / progress card, context lookup and Bot dispatch.
    */
-  async handleIncomingMessage(msg: LarkIncomingMessage): Promise<{
-    handled: boolean
-    reason?: string
-    requestId?: string
-  }> {
+  async acceptIncomingMessage(msg: LarkIncomingMessage): Promise<{ completion: Promise<IncomingResult> }> {
     await this.store.load()
     const currentNow = this.now()
 
@@ -251,9 +278,10 @@ export class BridgeEngine {
     })
     const transport = this.getTransport()
     const conn = this.getConnectionSnapshot()
+    const done = (result: IncomingResult) => ({ completion: Promise.resolve(result) })
 
-    // 1-2. Guard evaluation, persistent message_id dedupe and owner-state writes run as ONE
-    //      serialized step, so concurrent `/pair` attempts never share a stale attempt counter.
+    // Guard evaluation, persistent message_id dedupe and owner-state writes run as ONE serialized
+    // step, so concurrent `/pair` attempts never share a stale attempt counter.
     const gate = await this.serializeGuard(async () => {
       const ownerState = this.store.getOwnerState()
       const decision = evaluateIncomingMessage(msg, {
@@ -269,64 +297,77 @@ export class BridgeEngine {
       // are dropped before touching storage.
       if (decision.action === 'ignore') return { decision, ownerState, claimed: false }
       if (this.store.hasMessageId(msg.messageId)) return { decision, ownerState, claimed: false }
-      // Owner state first, claim second: if either write fails nothing is claimed in memory or on
-      // disk, so the redelivered event re-runs the (idempotent-direction) transition.
-      if ((decision.action === 'pair_success' || decision.action === 'reply_only') && decision.nextOwnerState) {
-        await this.store.saveOwnerState(decision.nextOwnerState)
-      }
+      // Claim first, owner state second: if the owner write fails the claim is rolled back, so
+      // the redelivered event applies the transition (e.g. a failed /pair attempt) exactly once.
       const claimed = await this.store.claimMessageId(msg.messageId, currentNow)
+      if (claimed && (decision.action === 'pair_success' || decision.action === 'reply_only') && decision.nextOwnerState) {
+        try {
+          await this.store.saveOwnerState(decision.nextOwnerState)
+        } catch (err) {
+          await this.releaseClaim(msg.messageId)
+          throw err
+        }
+      }
       return { decision, ownerState, claimed }
     })
     const { decision, ownerState } = gate
 
     if (decision.action === 'ignore') {
-      return { handled: false, reason: decision.reason }
+      return done({ handled: false, reason: decision.reason })
     }
     if (!gate.claimed) {
       this.log(`deduped duplicate Feishu message_id=${msg.messageId}`)
-      return { handled: false, reason: 'duplicate_message' }
+      return done({ handled: false, reason: 'duplicate_message' })
     }
 
     if (decision.action === 'pair_success') {
-      if (transport) {
-        await transport.replyText({
-          messageId: msg.messageId,
-          text: decision.replyText,
-          replyInThread: false,
-          uuid: `pair-${msg.messageId}`.slice(0, 50)
-        })
-      }
-      this.onNotify?.('Lark Bot 已完成 Owner 配对', `已绑定 Owner: ${maskFeishuId(msg.senderOpenId)}`)
       this.emitSnapshot()
-      return { handled: true, reason: 'pair_success' }
+      return {
+        completion: (async (): Promise<IncomingResult> => {
+          if (transport) {
+            await transport.replyText({
+              messageId: msg.messageId,
+              text: decision.replyText,
+              replyInThread: false,
+              uuid: `pair-${msg.messageId}`.slice(0, 50)
+            })
+          }
+          this.onNotify?.('Lark Bot 已完成 Owner 配对', `已绑定 Owner: ${maskFeishuId(msg.senderOpenId)}`)
+          return { handled: true, reason: 'pair_success' }
+        })()
+      }
     }
 
     if (decision.action === 'reply_only') {
-      const replyUuid = `guard-${msg.messageId}`.slice(0, 50)
-      const privateTarget = this.ownerDmTargetFor(msg, settings, ownerState)
-      if (transport && privateTarget) {
-        // Owner hints (e.g. empty prompt) stay private in owner-dm mode as well.
-        const card = buildNoticeCard(decision.replyText, { chatId: msg.chatId, domain: settings.domain })
-        await this.sendOwnerDmCard(transport, privateTarget, card, replyUuid).catch((err) => {
-          this.log(`owner DM notice failed: ${errText(err)}`)
-        })
-      } else if (msg.chatType === 'group' && settings.groupReplyMode === 'owner-dm') {
-        // Private mode never replies in the group: rejections without a private Owner target
-        // (non-owner @bot, unpaired bridge, ...) are dropped silently.
-        this.log(`owner-dm mode: suppressed group reply (${decision.reason}) for message_id=${msg.messageId}`)
-      } else if (transport) {
-        await transport.replyText({
-          messageId: msg.messageId,
-          text: decision.replyText,
-          replyInThread: false,
-          uuid: replyUuid
-        })
-      }
       this.emitSnapshot()
-      return { handled: true, reason: decision.reason }
+      return {
+        completion: (async (): Promise<IncomingResult> => {
+          const replyUuid = `guard-${msg.messageId}`.slice(0, 50)
+          const privateTarget = this.ownerDmTargetFor(msg, settings, ownerState)
+          if (transport && privateTarget) {
+            // Owner hints (e.g. empty prompt) stay private in owner-dm mode as well.
+            const card = buildNoticeCard(decision.replyText, { chatId: msg.chatId, domain: settings.domain })
+            await this.sendOwnerDmCard(transport, privateTarget, card, replyUuid).catch((err) => {
+              this.log(`owner DM notice failed: ${errText(err)}`)
+            })
+          } else if (msg.chatType === 'group' && settings.groupReplyMode === 'owner-dm') {
+            // Private mode never replies in the group: rejections without a private Owner target
+            // (non-owner @bot, unpaired bridge, ...) are dropped silently.
+            this.log(`owner-dm mode: suppressed group reply (${decision.reason}) for message_id=${msg.messageId}`)
+          } else if (transport) {
+            await transport.replyText({
+              messageId: msg.messageId,
+              text: decision.replyText,
+              replyInThread: false,
+              uuid: replyUuid
+            })
+          }
+          return { handled: true, reason: decision.reason }
+        })()
+      }
     }
 
-    // 3. Authorized request -> create opaque request_id and persist binding + initial record.
+    // Authorized request -> opaque request_id + durable initial record (still Phase 1).
     const requestId = `req_${randomUUID()}`
     const targetBot = decision.targetBot
     const timeoutMs = Math.max(5, settings.requestTimeoutSec) * 1000
@@ -340,21 +381,6 @@ export class BridgeEngine {
       rootId: msg.rootId,
       messageId: msg.messageId
     })
-
-    const existingBinding = this.store.getBinding(conv.conversationKey)
-    await this.store.upsertBinding({
-      conversationKey: conv.conversationKey,
-      tenantAppScope: conv.tenantAppScope,
-      chatId: msg.chatId,
-      chatType: msg.chatType,
-      threadOrRootId: conv.threadOrRootId,
-      targetBot,
-      lastRequestId: requestId,
-      lastMessageId: msg.messageId,
-      createdAt: existingBinding?.createdAt ?? currentNow,
-      updatedAt: currentNow
-    })
-
     // Group requests in `owner-dm` mode are answered privately in the Owner DM.
     const ownerDm = this.ownerDmTargetFor(msg, settings, ownerState)
     // Only the paired Owner can reach dispatch; real Feishu events carry no display name, and the
@@ -380,59 +406,110 @@ export class BridgeEngine {
       progressHistory: [],
       createdAt: currentNow,
       updatedAt: currentNow,
-      // Provisional (crash recovery only) until dispatch resets it to `dispatchedAt + timeoutMs`;
-      // includes the context lookup budget so a sweep cannot expire a request still being prepared.
+      // Provisional (crash recovery only) until dispatch resets it to `dispatchedAt + timeoutMs`.
+      // While this process prepares the request it is in `preparingRequestIds` and cannot time out.
       deadlineAt: currentNow + CONTEXT_LIMITS.timeoutMs + timeoutMs
     }
-    await this.store.saveRequest(record)
+    this.preparingRequestIds.add(requestId)
+    try {
+      await this.store.saveRequest(record)
+    } catch (err) {
+      this.preparingRequestIds.delete(requestId)
+      await this.releaseClaim(msg.messageId)
+      throw err
+    }
+    const existingBinding = this.store.getBinding(conv.conversationKey)
+    await this.store
+      .upsertBinding({
+        conversationKey: conv.conversationKey,
+        tenantAppScope: conv.tenantAppScope,
+        chatId: msg.chatId,
+        chatType: msg.chatType,
+        threadOrRootId: conv.threadOrRootId,
+        targetBot,
+        lastRequestId: requestId,
+        lastMessageId: msg.messageId,
+        createdAt: existingBinding?.createdAt ?? currentNow,
+        updatedAt: currentNow
+      })
+      .catch((err) => this.log(`binding update failed for ${requestId}: ${errText(err)}`))
     this.emitSnapshot()
 
-    // 4. Feishu acknowledgement. In-place: OnIt reaction + progress card replied to the message
-    //    (`reply_in_thread` w/ fallback). Owner-DM: progress card in the Owner's private chat only,
-    //    with no reaction, so the group sees nothing.
+    const completion = this.prepareAndDispatch({ msg, decision, record, transport, timeoutMs, conv, currentNow }).finally(
+      () => this.preparingRequestIds.delete(requestId)
+    )
+    return { completion }
+  }
+
+  /** Phase 2 of an accepted request: Feishu acknowledgement, context lookup, Bot dispatch. */
+  private async prepareAndDispatch(input: {
+    msg: LarkIncomingMessage
+    decision: Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'dispatch' }>
+    record: BridgeRequestRecord
+    transport: LarkTransport | null
+    timeoutMs: number
+    conv: { conversationKey: string }
+    currentNow: number
+  }): Promise<IncomingResult> {
+    const { msg, decision, record, transport, timeoutMs, conv, currentNow } = input
+    const { requestId, targetBot, ownerDm } = record
+
+    // Feishu acknowledgement. In-place: OnIt reaction + progress card replied to the message
+    // (`reply_in_thread` w/ fallback). Owner-DM: progress card in the Owner's private chat only,
+    // with no reaction, so the group sees nothing. Runs in the request queue and only while the
+    // request is unsettled, so no "received" card can follow a terminal card.
     let promptForBot = decision.promptText
     if (transport) {
-      const card = this.buildCard(record, { stage: 'received' })
-      try {
-        if (ownerDm) {
-          const sent = await this.sendOwnerDmCard(transport, ownerDm, card, requestId)
-          await this.store.updateRequest(requestId, (cur) => ({
-            ...cur,
-            progressMessageId: sent.messageId || cur.progressMessageId,
-            updatedAt: this.now()
-          }))
-        } else {
-          const reactionId = await transport.addReaction(msg.messageId, 'OnIt')
-          const reply = await transport.replyCard({
-            messageId: msg.messageId,
-            card,
-            replyInThread: decision.replyInThreadPreferred,
-            uuid: requestId
-          })
-          await this.store.updateRequest(requestId, (cur) => ({
-            ...cur,
-            reactionId: reactionId ?? cur.reactionId,
-            progressMessageId: reply.messageId || cur.progressMessageId,
-            threadId: reply.threadId ?? cur.threadId,
-            repliedInThread: reply.repliedInThread,
-            updatedAt: this.now()
-          }))
+      await this.withRequestLock(requestId, async () => {
+        if (this.isSettled(requestId)) return
+        const card = this.buildCard(record, { stage: 'received' })
+        try {
+          if (ownerDm) {
+            const sent = await this.sendOwnerDmCard(transport, ownerDm, card, requestId)
+            await this.store.updateRequest(requestId, (cur) => ({
+              ...cur,
+              progressMessageId: sent.messageId || cur.progressMessageId,
+              updatedAt: this.now()
+            }))
+          } else {
+            const reactionId = await transport.addReaction(msg.messageId, 'OnIt')
+            const reply = await transport.replyCard({
+              messageId: msg.messageId,
+              card,
+              replyInThread: decision.replyInThreadPreferred,
+              uuid: requestId
+            })
+            await this.store.updateRequest(requestId, (cur) => ({
+              ...cur,
+              reactionId: reactionId ?? cur.reactionId,
+              progressMessageId: reply.messageId || cur.progressMessageId,
+              threadId: reply.threadId ?? cur.threadId,
+              repliedInThread: reply.repliedInThread,
+              updatedAt: this.now()
+            }))
+          }
+        } catch (err) {
+          this.log(`failed sending initial Feishu card for ${requestId}: ${errText(err)}`)
         }
-      } catch (err) {
-        this.log(`failed sending initial Feishu card for ${requestId}: ${errText(err)}`)
-      }
+      })
 
       // Best-effort quoted-parent / merge_forward context (bounded; never blocks dispatch).
       const context = await buildMessageContext({
         transport,
         msg,
-        ownerOpenId: ownerState.ownerOpenId,
+        ownerOpenId: this.store.getOwnerState().ownerOpenId,
         log: this.log
       })
       promptForBot = composePromptWithContext(decision.promptText, context, msg.messageType === 'merge_forward')
     }
 
-    // 5. Dispatch to Orca Bot webhook with opaque request_id and resolved route URL.
+    // Never wake the Bot for a request that was settled meanwhile. Checked in the request queue,
+    // so a terminal transition queued before this point has fully committed.
+    if (await this.withRequestLock(requestId, async () => this.isSettled(requestId))) {
+      return { handled: true, reason: 'already_settled', requestId }
+    }
+
+    // Dispatch to Orca Bot webhook with opaque request_id and resolved route URL.
     const dispatchRes = await this.getDispatcher().dispatch(
       {
         request_id: requestId,
@@ -440,7 +517,7 @@ export class BridgeEngine {
         chat_type: msg.chatType,
         message_id: msg.messageId,
         thread_id: msg.threadId,
-        sender_name: senderName,
+        sender_name: record.senderName || 'Owner',
         target_bot: targetBot,
         text: promptForBot,
         received_at: new Date(currentNow).toISOString()
@@ -486,6 +563,17 @@ export class BridgeEngine {
 
     this.emitSnapshot()
     return { handled: true, reason: 'dispatched', requestId }
+  }
+
+  private isSettled(requestId: string): boolean {
+    const current = this.store.getRequest(requestId)
+    return !current || Boolean(current.outcome) || current.status === 'posted'
+  }
+
+  private async releaseClaim(messageId: string): Promise<void> {
+    await this.store.releaseMessageId(messageId).catch((err) => {
+      this.log(`dedupe claim rollback failed for message_id=${messageId}: ${errText(err)}`)
+    })
   }
 
   /** Receives interim progress callback from Bot MCP scoped strictly by `requestId`. */
@@ -538,6 +626,8 @@ export class BridgeEngine {
   /** Marks an overdue in-flight request as timed out and updates its Feishu card. */
   async handleTimeout(requestId: string): Promise<boolean> {
     await this.store.load()
+    // Live preparation is bounded by its own deadlines; its response window starts at dispatch.
+    if (this.preparingRequestIds.has(requestId)) return false
     const res = await this.transitionTerminal(requestId, 'timeout', (existing) => ({
       errorMessage: `等待 ${existing.targetBot} 回调超过 ${this.getSettings().requestTimeoutSec} 秒（request_id: ${requestId}）。请检查 Orca 中该轮运行状态后重试。`
     }))
@@ -663,7 +753,6 @@ export class BridgeEngine {
       }
       if (existing.status === 'posted' || existing.outcome) return alreadySettled(existing)
 
-      this.clearTimer(requestId)
       const completedAt = this.now()
       const { finalAnswer, errorMessage } = detail(existing)
       // Intermediate state persistence: `completed` | `failed` | `timeout` before posting to Feishu.
@@ -679,6 +768,9 @@ export class BridgeEngine {
       if (!staged) {
         return { ok: false, code: 'not_found', message: `Unknown request_id: ${requestId}` }
       }
+      // Only once the outcome is durable: a failed write above keeps the timeout armed and the
+      // request unsettled (in memory and on disk), so a retried callback can still settle it.
+      this.clearTimer(requestId)
 
       if (outcome === 'timeout' || outcome === 'failed') {
         this.onNotify?.(

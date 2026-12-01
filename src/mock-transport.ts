@@ -103,13 +103,21 @@ export class MockLarkTransport implements LarkTransport {
     this.onStatus?.(this.getStatus())
   }
 
+  /** Emits a transport-managed connection state change (e.g. an internal reconnect). */
+  simulateStatus(state: LarkTransportStatus['state'], error?: string): void {
+    this.status = { ...this.status, state, since: Date.now(), error }
+    this.onStatus?.(this.getStatus())
+  }
+
   async simulateIncoming(msg: LarkIncomingMessage): Promise<void> {
     this.status = { ...this.status, lastEventAt: Date.now() }
     this.onStatus?.(this.getStatus())
     if (!this.onMessage) {
       throw new Error('MockLarkTransport has not been started')
     }
-    await this.onMessage(msg)
+    // Tests observe the whole pipeline: wait for Phase 2 as well.
+    const accepted = await this.onMessage(msg)
+    await accepted?.completion
   }
 
   async addReaction(messageId: string, emojiType: string): Promise<string | null> {

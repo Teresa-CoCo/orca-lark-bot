@@ -340,3 +340,24 @@ test('ignored group chatter does not rebuild / broadcast the panel snapshot per 
   await transport.stop()
   assert.equal(snapshots(), before + 1, 'connection-state changes are pushed immediately')
 })
+
+test('R2-P1-2: a transport-managed reconnect (error -> connected) flushes undelivered answers once', async () => {
+  const { transport, dispatched, controller } = await setup({ settings: { groupReplyMode: 'owner-dm' } })
+  await transport.simulateIncoming(msg({ messageId: 'om_rc', text: '@_user_1 /Rotta hi', mentions: BOT_MENTION }))
+  const reqId = dispatched[0].payload.request_id
+  transport.failPatchForMessageIds.add(transport.sentCards[0].messageId)
+  transport.failSendCardForReceiveIds.add('oc_owner_dm')
+  transport.failSendCardForReceiveIds.add('ou_owner')
+  transport.simulateStatus('error', 'WebSocket connection closed')
+  assert.equal((await controller.engine.handleBotComplete({ requestId: reqId, answer: 'FINAL_RC' })).code, 'delivery_failed')
+  assert.equal(controller.store.getRequest(reqId)?.status, 'completed')
+
+  transport.failPatchForMessageIds.clear()
+  transport.failSendCardForReceiveIds.clear()
+  const patchesBefore = transport.cardPatches.length
+  transport.simulateStatus('connected') // internal reconnect: no explicit transport.start()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(controller.store.getRequest(reqId)?.status, 'posted')
+  assert.equal(transport.cardPatches.length, patchesBefore + 1)
+  assert.match(JSON.stringify(transport.cardPatches.at(-1)?.card), /FINAL_RC/)
+})

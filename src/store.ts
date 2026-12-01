@@ -138,6 +138,25 @@ export class BridgeStore {
     })
   }
 
+  /**
+   * Rolls back a claim whose follow-up acceptance write failed, so the redelivered event is
+   * processed instead of being dropped as a duplicate.
+   */
+  async releaseMessageId(messageId: string): Promise<void> {
+    return this.enqueue(async () => {
+      await this.load()
+      if (!this.dedupeMap.has(messageId)) return
+      const next = new Map(this.dedupeMap)
+      next.delete(messageId)
+      const serialized: DedupeEntry[] = Array.from(next.entries()).map(([id, seenAt]) => ({
+        messageId: id,
+        seenAt
+      }))
+      await this.storage.set(STORAGE_KEYS.dedupe, toPlainJson(serialized))
+      this.dedupeMap = next
+    })
+  }
+
   hasMessageId(messageId: string): boolean {
     return this.dedupeMap.has(messageId)
   }
@@ -203,21 +222,32 @@ export class BridgeStore {
       .map((item) => structuredClone(item))
   }
 
+  /**
+   * Writes `next` durably, then publishes it in memory. A failed write leaves memory on the
+   * previous (still persisted) collection so callers can retry.
+   */
+  private async commitRequests(next: Map<string, BridgeRequestRecord>): Promise<void> {
+    await this.storage.set(STORAGE_KEYS.requests, toPlainJson(Array.from(next.values())))
+    this.requestsMap = next
+  }
+
   async saveRequest(record: BridgeRequestRecord): Promise<BridgeRequestRecord> {
     return this.enqueue(async () => {
       await this.load()
-      this.requestsMap.set(record.requestId, structuredClone(record))
-      if (this.requestsMap.size > MAX_REQUEST_RECORDS) {
-        const ordered = Array.from(this.requestsMap.values()).sort((a, b) => a.createdAt - b.createdAt)
-        const overflow = ordered.length - MAX_REQUEST_RECORDS
+      const next = new Map(this.requestsMap)
+      next.set(record.requestId, structuredClone(record))
+      if (next.size > MAX_REQUEST_RECORDS) {
+        // Retention applies only to delivered history: in-flight and undelivered terminal
+        // records are never evicted, otherwise a pending answer could be lost.
+        const prunable = Array.from(next.values())
+          .filter((r) => r.status === 'posted')
+          .sort((a, b) => a.createdAt - b.createdAt)
+        const overflow = Math.min(next.size - MAX_REQUEST_RECORDS, prunable.length)
         for (let i = 0; i < overflow; i++) {
-          this.requestsMap.delete(ordered[i].requestId)
+          next.delete(prunable[i].requestId)
         }
       }
-      await this.storage.set(
-        STORAGE_KEYS.requests,
-        toPlainJson(Array.from(this.requestsMap.values()))
-      )
+      await this.commitRequests(next)
       return structuredClone(record)
     })
   }
@@ -231,11 +261,9 @@ export class BridgeStore {
       const current = this.requestsMap.get(requestId)
       if (!current) return null
       const updated = updater(structuredClone(current))
-      this.requestsMap.set(requestId, structuredClone(updated))
-      await this.storage.set(
-        STORAGE_KEYS.requests,
-        toPlainJson(Array.from(this.requestsMap.values()))
-      )
+      const next = new Map(this.requestsMap)
+      next.set(requestId, structuredClone(updated))
+      await this.commitRequests(next)
       return structuredClone(updated)
     })
   }

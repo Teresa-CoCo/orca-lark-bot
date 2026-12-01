@@ -20,7 +20,13 @@ import type {
   LarkTransport,
   LarkTransportStatus
 } from './types'
-import { fallbackReplyUuid } from './types'
+import { FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid } from './types'
+
+/** Combines the caller's cancellation with a per-request deadline so no Feishu call can hang. */
+function withDeadline(signal: AbortSignal | undefined, ms = FEISHU_HTTP_TIMEOUT_MS): AbortSignal {
+  const timeout = AbortSignal.timeout(ms)
+  return signal ? AbortSignal.any([signal, timeout]) : timeout
+}
 
 export interface FeishuDirectTransportOptions {
   appId: string
@@ -358,28 +364,38 @@ export class FeishuDirectTransport implements LarkTransport {
     const startMs = Date.now()
     this.setStatus({ lastEventAt: startMs })
 
-    // Acknowledge immediately within Feishu's 3-second window so events are not redelivered,
-    // while dispatching async bridge processing in the background.
-    const ackBytes = textEncoder.encode(JSON.stringify({ code: 200, headers: null, data: null }))
-    const ackFrame: Pbbp2Frame = {
-      ...frame,
-      headers: [...frame.headers, { key: 'biz_rt', value: String(Date.now() - startMs) }],
-      payload: ackBytes
-    }
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(marshalPbbp2Frame(ackFrame))
+    const sendAck = (code: number): void => {
+      const ackBytes = textEncoder.encode(JSON.stringify({ code, headers: null, data: null }))
+      const ackFrame: Pbbp2Frame = {
+        ...frame,
+        headers: [...frame.headers, { key: 'biz_rt', value: String(Date.now() - startMs) }],
+        payload: ackBytes
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(marshalPbbp2Frame(ackFrame))
+      }
     }
 
+    // ACK (within Feishu's 3 s window) only once the bridge has durably accepted the event
+    // (Phase 1: local guard / dedupe claim / request record, no network I/O). If that fails, a
+    // non-200 ACK makes Feishu redeliver. Feishu sends and dispatch (Phase 2) run after the ACK.
+    let accepted: void | { completion?: Promise<unknown> } = undefined
     if (frameType === 'event' && this.onMessage) {
       const parsed = parseFeishuReceiveEvent(payload)
       if (parsed) {
         try {
-          await this.onMessage(parsed)
+          accepted = await this.onMessage(parsed)
         } catch (err) {
-          this.log(`feishu message handler error: ${err instanceof Error ? err.message : String(err)}`)
+          this.log(`feishu message not accepted, requesting redelivery: ${err instanceof Error ? err.message : String(err)}`)
+          sendAck(500)
+          return
         }
       }
     }
+    sendAck(200)
+    void accepted?.completion?.catch((err: unknown) => {
+      this.log(`feishu message processing error: ${err instanceof Error ? err.message : String(err)}`)
+    })
   }
 
   private async fetchWsEndpoint(): Promise<{ url: string; config?: WsClientConfig }> {
@@ -389,7 +405,8 @@ export class FeishuDirectTransport implements LarkTransport {
         'Content-Type': 'application/json',
         locale: 'zh'
       },
-      body: JSON.stringify({ AppID: this.appId, AppSecret: this.appSecret })
+      body: JSON.stringify({ AppID: this.appId, AppSecret: this.appSecret }),
+      signal: withDeadline(undefined)
     })
     const body = (await res.json()) as {
       code?: number
@@ -402,7 +419,7 @@ export class FeishuDirectTransport implements LarkTransport {
     return { url: body.data.URL, config: body.data.ClientConfig }
   }
 
-  private async getTenantAccessToken(): Promise<string> {
+  private async getTenantAccessToken(signal: AbortSignal): Promise<string> {
     const now = Date.now()
     if (this.tokenCache && now < this.tokenCache.expiresAt - 60_000) {
       return this.tokenCache.token
@@ -412,7 +429,8 @@ export class FeishuDirectTransport implements LarkTransport {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        body: JSON.stringify({ app_id: this.appId, app_secret: this.appSecret })
+        body: JSON.stringify({ app_id: this.appId, app_secret: this.appSecret }),
+        signal
       }
     )
     const body = (await res.json()) as {
@@ -439,8 +457,11 @@ export class FeishuDirectTransport implements LarkTransport {
     payload?: Record<string, unknown>,
     signal?: AbortSignal
   ): Promise<T> {
-    const token = await this.getTenantAccessToken()
-    signal?.throwIfAborted()
+    // One deadline covers token acquisition, the request and reading its body.
+    const deadline = withDeadline(signal)
+    deadline.throwIfAborted()
+    const token = await this.getTenantAccessToken(deadline)
+    deadline.throwIfAborted()
     const res = await this.fetchImpl(`${this.domain}${path}`, {
       method,
       headers: {
@@ -448,14 +469,15 @@ export class FeishuDirectTransport implements LarkTransport {
         'Content-Type': 'application/json; charset=utf-8'
       },
       body: payload ? JSON.stringify(payload) : undefined,
-      signal
+      signal: deadline
     })
     const body = (await res.json()) as { code?: number; msg?: string; data?: T } & T
-    if (!res.ok || (typeof body.code === 'number' && body.code !== 0)) {
+    // Strict envelope: only a numeric `code === 0` confirms the operation.
+    if (!res.ok || typeof body?.code !== 'number' || body.code !== 0) {
       const err = new Error(
-        `Feishu API ${method} ${path} failed (HTTP ${res.status}, code=${body.code}): ${body.msg ?? 'unknown'}`
+        `Feishu API ${method} ${path} failed (HTTP ${res.status}, code=${body?.code}): ${body?.msg ?? 'unknown'}`
       ) as Error & { feishuCode?: number }
-      err.feishuCode = body.code
+      err.feishuCode = body?.code
       throw err
     }
     return (body.data ?? body) as T
