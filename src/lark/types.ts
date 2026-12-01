@@ -61,6 +61,12 @@ export interface LarkTransport {
     replyInThread: boolean
     uuid?: string
   }): Promise<LarkReplyResult>
+  /** Sends a brand-new card message into a chat (`receive_id_type=chat_id`), not tied to any message. */
+  sendCard(params: {
+    chatId: string
+    card: Record<string, unknown>
+    uuid?: string
+  }): Promise<LarkReplyResult>
   patchCard(messageId: string, card: Record<string, unknown>): Promise<void>
   replyText(params: {
     messageId: string

@@ -22,6 +22,10 @@ interface LarkNodeSdkModule {
           path: { message_id: string }
           data: { msg_type: string; content: string; reply_in_thread?: boolean; uuid?: string }
         }): Promise<{ data?: { message_id?: string; thread_id?: string } }>
+        create(req: {
+          params: { receive_id_type: 'chat_id' }
+          data: { receive_id: string; msg_type: string; content: string; uuid?: string }
+        }): Promise<{ data?: { message_id?: string; thread_id?: string } }>
         patch(req: {
           path: { message_id: string }
           data: { content: string }
@@ -239,6 +243,23 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       replyInThread: params.replyInThread,
       uuid: params.uuid
     })
+  }
+
+  async sendCard(params: {
+    chatId: string
+    card: Record<string, unknown>
+    uuid?: string
+  }): Promise<LarkReplyResult> {
+    const res = await this.client.im.message.create({
+      params: { receive_id_type: 'chat_id' },
+      data: {
+        receive_id: params.chatId,
+        msg_type: 'interactive',
+        content: JSON.stringify(params.card),
+        ...(params.uuid ? { uuid: params.uuid } : {})
+      }
+    })
+    return { messageId: res.data?.message_id ?? '', threadId: res.data?.thread_id, repliedInThread: false }
   }
 
   async patchCard(messageId: string, card: Record<string, unknown>): Promise<void> {

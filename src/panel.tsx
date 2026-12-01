@@ -223,6 +223,9 @@ function requestTone(
 }
 
 function requestLabel(req: RequestSummary): string {
+  if (req.kind === 'notify') {
+    return req.outcome === 'failed' ? 'Failed' : 'Sent'
+  }
   if (req.status === 'posted' && req.outcome) {
     return req.outcome === 'completed'
       ? 'Completed'
@@ -509,13 +512,13 @@ export default function LarkBotPanel() {
 
       <Card
         title="最近飞书请求"
-        description={`共 ${snap.stats.totalRequests} 条 · 进行中 ${snap.stats.inFlight} · 已去重消息 ${snap.stats.dedupedMessages} 条`}
+        description={`共 ${snap.stats.totalRequests} 条 · 进行中 ${snap.stats.inFlight} · 主动推送 ${snap.stats.notifications} 条 · 已去重消息 ${snap.stats.dedupedMessages} 条`}
       >
         {snap.recentRequests.length === 0 ? (
           <EmptyState
             icon="activity"
             title="暂无飞书请求"
-            description="完成配对并连上飞书长连接后，来自私聊或白名单群的请求会显示在这里。"
+            description="完成配对并连上飞书长连接后，来自私聊或白名单群的请求（以及 Bot 通过 lark_bridge_notify 主动推送的消息）会显示在这里。"
           />
         ) : (
           <List label="Recent Feishu requests">
@@ -529,6 +532,8 @@ export default function LarkBotPanel() {
                 <Row gap="xs" align="center" justify="between">
                   <Row gap="xs" align="center" wrap>
                     <Badge tone={requestTone(req)}>{requestLabel(req)}</Badge>
+                    {req.kind === 'notify' ? <Badge tone="accent">Notify</Badge> : null}
+                    {req.deliveredLate ? <Badge tone="warning">Late</Badge> : null}
                     <Badge tone="accent">{req.targetBot}</Badge>
                     <Badge tone="neutral">{req.chatType === 'p2p' ? 'DM' : 'Group'}</Badge>
                   </Row>

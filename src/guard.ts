@@ -1,7 +1,13 @@
-import { randomInt } from 'node:crypto'
+import { createHash, randomInt } from 'node:crypto'
 import type { LarkIncomingMessage } from './lark/types'
 import { findBotRouteByName } from './routes'
-import type { BotRouteEntry, FeishuChatType, OwnerPairingState, PendingPairingCode } from './types'
+import type {
+  BotRouteEntry,
+  ConversationBinding,
+  FeishuChatType,
+  OwnerPairingState,
+  PendingPairingCode
+} from './types'
 
 export const PAIRING_TTL_MS = 10 * 60 * 1000
 export const PAIRING_MAX_ATTEMPTS = 5
@@ -72,6 +78,16 @@ export function extractBotRouteCommand(
   return { matched: true, route, prompt: match[2].trim() }
 }
 
+/** `<domain>|<appId>` prefix shared by every conversation of the currently configured Feishu app. */
+export function buildAppScope(domain: string, appId: string): string {
+  return `${domain.replace(/\/+$/, '')}|${appId || 'local-app'}`
+}
+
+/**
+ * Derives the per-conversation binding scope and the opaque `conversation_key` handed to the Bot.
+ * The key is a stable SHA-256 digest of `<app scope>|<bot>|<chat_id>|<thread/root>` so it survives
+ * restarts while never exposing `chat_id` or `app_id` to the Bot, its automations, or logs.
+ */
 export function buildConversationKey(params: {
   domain: string
   appId: string
@@ -83,7 +99,7 @@ export function buildConversationKey(params: {
   messageId: string
 }): { tenantAppScope: string; threadOrRootId: string; conversationKey: string } {
   const botScope = params.targetBot?.trim()
-  const baseScope = `${params.domain.replace(/\/+$/, '')}|${params.appId || 'local-app'}`
+  const baseScope = buildAppScope(params.domain, params.appId)
   const tenantAppScope = botScope ? `${baseScope}|${botScope.toLowerCase()}` : baseScope
   const threadOrRootId = params.threadId
     ? `thread:${params.threadId}`
@@ -92,11 +108,62 @@ export function buildConversationKey(params: {
       : params.chatType === 'p2p'
         ? `dm:${params.chatId}`
         : `msg:${params.messageId}`
+  const digest = createHash('sha256')
+    .update(`${tenantAppScope}|${params.chatId}|${threadOrRootId}`)
+    .digest('hex')
+    .slice(0, 32)
   return {
     tenantAppScope,
     threadOrRootId,
-    conversationKey: `${tenantAppScope}|${params.chatId}|${threadOrRootId}`
+    conversationKey: `conv_${digest}`
   }
+}
+
+export type NotifyTargetDecision =
+  | { allowed: true }
+  | { allowed: false; reason: 'owner_unpaired' | 'not_owner_dm' | 'group_not_allowed' | 'app_changed'; message: string }
+
+/**
+ * Re-checks, at send time, that a persisted conversation may still receive Bot-initiated messages
+ * (`lark_bridge_notify` and late complete/fail): only the paired Owner's DM, or a group that is still
+ * in `allowedChatIds`, under the currently configured Feishu app. Messages never echo `chat_id`.
+ */
+export function evaluateNotifyTarget(
+  target: Pick<ConversationBinding, 'chatId' | 'chatType' | 'tenantAppScope'>,
+  ctx: { ownerState: OwnerPairingState; allowedChatIds: readonly string[]; appScope: string }
+): NotifyTargetDecision {
+  if (!ctx.ownerState.ownerOpenId) {
+    return {
+      allowed: false,
+      reason: 'owner_unpaired',
+      message: 'No Owner is paired with this bridge; proactive messages are disabled until pairing is completed.'
+    }
+  }
+  if (target.tenantAppScope !== ctx.appScope && !target.tenantAppScope.startsWith(`${ctx.appScope}|`)) {
+    return {
+      allowed: false,
+      reason: 'app_changed',
+      message: 'This conversation belongs to a previously configured Feishu app and can no longer be messaged.'
+    }
+  }
+  if (target.chatType === 'p2p') {
+    if (!ctx.ownerState.ownerDmChatId || target.chatId !== ctx.ownerState.ownerDmChatId) {
+      return {
+        allowed: false,
+        reason: 'not_owner_dm',
+        message: 'This direct-message conversation is not the paired Owner\'s DM (the Owner may have been re-paired or revoked).'
+      }
+    }
+    return { allowed: true }
+  }
+  if (!ctx.allowedChatIds.includes(target.chatId)) {
+    return {
+      allowed: false,
+      reason: 'group_not_allowed',
+      message: 'This group conversation is no longer in the allowedChatIds allowlist.'
+    }
+  }
+  return { allowed: true }
 }
 
 export type GuardDecision =

@@ -10,6 +10,8 @@ export interface BuildProgressCardParams {
   progressHistory?: readonly ProgressEntry[]
   finalAnswer?: string
   errorMessage?: string
+  /** Optional grey note shown above the body (e.g. late delivery after timeout). */
+  note?: string
 }
 
 const STAGE_META: Record<CardStage, { title: string; template: string; badge: string }> = {
@@ -52,6 +54,13 @@ function truncate(text: string, maxLen: number): string {
 export function buildStageCard(params: BuildProgressCardParams): Record<string, unknown> {
   const meta = STAGE_META[params.stage]
   const elements: Record<string, unknown>[] = []
+
+  if (params.note?.trim()) {
+    elements.push({
+      tag: 'markdown',
+      content: `<font color="grey">${truncate(params.note, 300)}</font>`
+    })
+  }
 
   if (params.stage === 'received') {
     elements.push({
@@ -113,6 +122,41 @@ export function buildStageCard(params: BuildProgressCardParams): Record<string, 
     },
     body: {
       elements
+    }
+  }
+}
+
+/**
+ * Builds the card for a proactive Bot -> Feishu push (`lark_bridge_notify`), styled like the
+ * final-answer card so async results read the same as synchronous ones.
+ */
+export function buildNotifyCard(params: {
+  botName: string
+  notifyId: string
+  text: string
+}): Record<string, unknown> {
+  return {
+    schema: '2.0',
+    config: {
+      wide_screen_mode: true,
+      update_multi: true
+    },
+    header: {
+      template: 'indigo',
+      title: {
+        tag: 'plain_text',
+        content: `${params.botName} · 消息推送`
+      }
+    },
+    body: {
+      elements: [
+        { tag: 'markdown', content: truncate(params.text, 12000) },
+        { tag: 'hr' },
+        {
+          tag: 'markdown',
+          content: `<font color="grey">Bot: ${params.botName} · Notify: \`${params.notifyId}\` · Status: NOTIFY</font>`
+        }
+      ]
     }
   }
 }

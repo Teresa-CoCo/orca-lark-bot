@@ -355,7 +355,8 @@ export class BridgeWorkerController {
     const handlers: CallbackHandlers = {
       onProgress: (input) => this.engine.handleBotProgress(input),
       onComplete: (input) => this.engine.handleBotComplete(input),
-      onFail: (input) => this.engine.handleBotFail(input)
+      onFail: (input) => this.engine.handleBotFail(input),
+      onNotify: (input) => this.engine.handleBotNotify(input)
     }
     const server = new LocalCallbackServer({
       port: this.settings.callbackPort,
@@ -586,7 +587,7 @@ export class BridgeWorkerController {
         const snap = this.engine.getSnapshot()
         return `State=${snap.connection.state}, Bot=${snap.targetBot}, Routes=${snap.routes.length}, Owner=${
           snap.ownerPairing.ownerOpenId ?? 'unpaired'
-        }, Requests=${snap.stats.totalRequests}`
+        }, Requests=${snap.stats.totalRequests}, Notifications=${snap.stats.notifications}`
       })
     )
   }

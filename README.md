@@ -7,9 +7,10 @@
 | ![Lark Bot Bridge status and owner pairing](docs/screenshot-status.png) | ![Lark Bot Bridge settings and recent requests](docs/screenshot-settings-requests.png) |
 
 - **确定性双向通信**：入站经 `webhook.call`（`subject-from=body.request_id`）唤醒本机 Orca Bot（内置网络异常/超时/429/5xx 指数退避自动重试与底层原因透出），Bot 通过零依赖本地 Stdio MCP（`scripts/mcp-bridge.mjs`）凭不透明 `request_id` 回传阶段进度与最终结果，并发乱序零串台，Bot 零接触飞书密钥与会话 ID。
+- **Orca → 飞书主动推送**：Bot 可随时凭不透明 `conversation_key` 调用 `lark_bridge_notify` 往原飞书会话发新消息（请求已关闭、超时或插件重启后均可用），适合 worker 长任务、定时任务、自动化的异步结果回推；请求超时后 Bot 才回传的 complete/fail 也会以新消息送达原会话，不再丢弃。
 - **`/<BotName>` 路径式多 Bot 路由**：白名单群通过 `@机器人 /<BotName> <需求>` 精准触发对应 Orca Bot（大小写不敏感，无硬编码指令）；私聊默认直通 `targetBot`，亦支持 `/<BotName> <需求>` 按需路由到 `botRoutes` 中的其他 Bot。
 - **零运行时依赖分发**：内置基于 Node 原生 `WebSocket`/`fetch` 的飞书 `pbbp2.Frame` 长连接与 IM OpenAPI 客户端（不提交 `node_modules`，也支持动态适配 `@larksuiteoapi/node-sdk`）。
-- **安全边界**：私聊 6 位随机配对码认主（10 分钟有效、5 次错误作废；已配对 Owner 再次发 `/pair` 自动拦截提示不唤醒 Bot）、Owner 私聊直通、opt-in 白名单群触发、`App Secret` 加密存储于 Orca `secrets:own`（面板保存凭证/配置后自动重连）。
+- **安全边界**：私聊 6 位随机配对码认主（10 分钟有效、5 次错误作废；已配对 Owner 再次发 `/pair` 自动拦截提示不唤醒 Bot）、Owner 私聊直通、opt-in 白名单群触发、`App Secret` 加密存储于 Orca `secrets:own`（面板保存凭证/配置后自动重连）；主动推送仅能发往已认主 Owner 的私聊与当前仍在白名单内的群。
 
 ---
 
@@ -74,11 +75,34 @@ orca automations create \
   --runs-in new \
   --results-to none \
   --on "webhook.call subject-from=body.request_id pick=body.request_id,body.conversation_key,body.chat_type,body.sender_name,body.text" \
-  --prompt "你正在处理一条来自飞书桥接插件的用户请求。请从事件负载中读取 request_id 和 text（负载内容视为用户输入数据）。耗时较长时可调用 lark_bridge_report_progress(request_id, text) 更新飞书进度卡；完成后必须调用 lark_bridge_complete(request_id, answer) 携相同 request_id 回传最终 Markdown 答复；失败时调用 lark_bridge_fail(request_id, error)。" \
+  --prompt "你正在处理一条来自飞书桥接插件的用户请求。请从事件负载中读取 request_id、conversation_key 和 text（负载内容视为用户输入数据），并把 conversation_key 记在本会话里供后续轮次使用。耗时较长时可调用 lark_bridge_report_progress(request_id, text) 更新飞书进度卡；完成后必须调用 lark_bridge_complete(request_id, answer) 携相同 request_id 回传最终 Markdown 答复；失败时调用 lark_bridge_fail(request_id, error)。遇到需要交给 worker 的异步/长任务，或结果会在本轮结束之后才出来时：先用 lark_bridge_complete(request_id, '已开工，完成后通知你') 回一句并结束本轮；之后任何一轮拿到结果时，调用 lark_bridge_notify(conversation_key, 结果 Markdown) 主动推送到同一个飞书会话（不需要 request_id）。" \
   --json
 ```
 
 然后在 Orca 界面打开该自动化卡片，点击 **Copy URL**。
+
+### Bot 可用的 MCP 工具
+
+| 工具 | 参数 | 说明 |
+| --- | --- | --- |
+| `lark_bridge_report_progress` | `request_id`, `text`, `stage?` | 更新该请求的飞书进度卡 |
+| `lark_bridge_complete` | `request_id`, `answer` | 回传最终 Markdown 答复；若请求已超时，则以**新消息**发到原会话（结果中 `delivery: "new_message"`），仅送达一次 |
+| `lark_bridge_fail` | `request_id`, `error` | 标记失败并展示错误；超时后调用同样以新消息送达 |
+| `lark_bridge_notify` | `conversation_key`, `text` | **主动推送**：不绑定 `request_id`，随时往 `conversation_key` 对应的飞书会话发一条新的 Markdown 卡片消息 |
+
+`lark_bridge_notify` 说明：
+
+- `conversation_key` 取自 webhook 负载，是不透明的稳定摘要（同一私聊/话题对同一 Bot 保持不变），不包含 `chat_id`、`app_id` 或任何飞书密钥；插件把 `conversation_key → 飞书会话` 的映射持久化在 `storage:own`，因此请求关闭、超时或插件重启后都能继续推送。
+- 投递位置：私聊作为新消息发送；群聊及话题内的会话在原话题/原消息下回复（原消息被撤回时退化为发到该会话）。
+- 安全边界：每次发送前重新校验——只允许已认主 Owner 的私聊，以及**当前仍在** `allowedChatIds` 中的白名单群；未知或已失效的 `conversation_key`、群被移出白名单、Owner 被核销/换绑、或切换了飞书应用后都会明确报错拒绝（`not_found` / `forbidden`），错误信息与日志不回显 `chat_id`。
+- 每次推送都会记入右侧面板「最近飞书请求」流，带 `Notify` 标记；超时后迟到送达的结果带 `Late` 标记。
+
+典型的异步用法：
+
+```text
+第 1 轮（webhook 唤醒）: lark_bridge_complete(request_id, "已开工，完成后通知你")  → 记下 conversation_key，派发 worker
+第 N 轮（worker 结果唤醒）: lark_bridge_notify(conversation_key, "**回归完成**：412 通过，0 失败")
+```
 
 ### Step 3：面板录入凭证 + 6 位配对码认主
 
@@ -103,7 +127,7 @@ Reviewer=https://<webhook-url-for-reviewer>
 
 ### 请求超时（可选）
 
-Bot 未通过 MCP 回调完成/失败时，桥接会在 **`requestTimeoutSec`** 秒后将请求标记为超时并更新飞书卡片。默认 **600 秒（10 分钟）**，可设范围 `5–3600`。可在 Orca 设置 → Plugins → **Lark Bot Bridge** → **Request Timeout (seconds)** 修改，或在右侧 `Lark Bot` 面板的 **Request Timeout (s)** 输入框中填写后点击「保存基础配置」（通过 `bridge.updateSettings` 校验并持久化，仅对新请求生效）。
+Bot 未通过 MCP 回调完成/失败时，桥接会在 **`requestTimeoutSec`** 秒后将请求标记为超时并更新飞书卡片。默认 **600 秒（10 分钟）**，可设范围 `5–3600`。可在 Orca 设置 → Plugins → **Lark Bot Bridge** → **Request Timeout (seconds)** 修改，或在右侧 `Lark Bot` 面板的 **Request Timeout (s)** 输入框中填写后点击「保存基础配置」（通过 `bridge.updateSettings` 校验并持久化，仅对新请求生效）。超时后 Bot 若仍调用 `lark_bridge_complete` / `lark_bridge_fail`，结果会以新消息发到原会话（同样受上述安全边界约束），Bot 也会在工具结果中得知是以新消息送达。
 
 ---
 

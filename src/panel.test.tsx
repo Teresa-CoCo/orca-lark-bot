@@ -47,6 +47,7 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
       inFlight: 0,
       completed: 0,
       failedOrTimeout: 0,
+      notifications: 0,
       dedupedMessages: 0,
       bindingsCount: 0
     },
@@ -123,16 +124,32 @@ test('renders bridge status, generates pairing code, saves secret safely, and up
       },
       recentRequests: [
         {
-          requestId: 'req_ui_1',
+          requestId: 'ntf_ui_1',
+          kind: 'notify',
           messageId: 'om_ui_1',
           chatId: 'oc_dm_1',
           chatType: 'p2p',
-          conversationKey: 'k1',
+          conversationKey: 'conv_k1',
+          targetBot: 'MyBot',
+          status: 'posted',
+          outcome: 'completed',
+          promptSummary: '发布清单异步核对完成',
+          createdAt: 1_795_666_990_000,
+          updatedAt: 1_795_666_990_000
+        },
+        {
+          requestId: 'req_ui_1',
+          kind: 'request',
+          messageId: 'om_ui_1',
+          chatId: 'oc_dm_1',
+          chatType: 'p2p',
+          conversationKey: 'conv_k1',
           targetBot: 'MyBot',
           status: 'posted',
           outcome: 'completed',
           promptSummary: '整理发布清单',
           answerPreview: '已整理完成',
+          deliveredLate: true,
           createdAt: 1_795_666_920_000,
           updatedAt: 1_795_666_950_000
         }
@@ -142,6 +159,7 @@ test('renders bridge status, generates pairing code, saves secret safely, and up
         inFlight: 0,
         completed: 1,
         failedOrTimeout: 0,
+        notifications: 1,
         dedupedMessages: 1,
         bindingsCount: 1
       }
@@ -151,6 +169,13 @@ test('renders bridge status, generates pairing code, saves secret safely, and up
   assert.ok(view.find({ text: 'Online' }))
   assert.ok(view.find({ text: 'Paired' }))
   assert.ok(view.find({ type: 'ListItem', text: /整理发布清单/ }))
+  // Proactive lark_bridge_notify pushes and late-delivered results are visible in the request flow.
+  assert.ok(view.find({ type: 'ListItem', text: /发布清单异步核对完成/ }))
+  assert.ok(view.find({ text: 'Notify' }))
+  assert.ok(view.find({ text: 'Sent' }))
+  assert.ok(view.find({ text: 'Late' }))
+  assert.ok(view.find({ text: /主动推送 1 条/ }))
+  assert.equal(JSON.stringify(view.tree()).includes('oc_dm_1'), false, 'panel never renders chat_id')
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

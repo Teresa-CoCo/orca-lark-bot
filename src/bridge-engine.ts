@@ -2,13 +2,16 @@ import { randomUUID } from 'node:crypto'
 import type { CallbackOutcome } from './bot/callback-server'
 import type { BotDispatcher } from './bot/webhook-dispatcher'
 import {
+  buildAppScope,
   buildConversationKey,
   evaluateIncomingMessage,
+  evaluateNotifyTarget,
   generatePairingCode,
-  parseAllowedChatIds
+  parseAllowedChatIds,
+  type NotifyTargetDecision
 } from './guard'
-import { buildStageCard } from './lark/cards'
-import type { LarkIncomingMessage, LarkTransport } from './lark/types'
+import { buildNotifyCard, buildStageCard } from './lark/cards'
+import type { LarkIncomingMessage, LarkReplyResult, LarkTransport } from './lark/types'
 import { maskWebhookUrl, resolveBotRoutes, summarizeBotRoutes } from './routes'
 import type { BridgeStore } from './store'
 import type {
@@ -16,6 +19,7 @@ import type {
   BridgeSettings,
   BridgeSnapshot,
   ConnectionSnapshot,
+  ConversationBinding,
   RequestSummary
 } from './types'
 
@@ -36,6 +40,17 @@ function summarize(text: string, maxLen: number): string {
   const clean = text.replace(/\s+/g, ' ').trim()
   if (clean.length <= maxLen) return clean
   return `${clean.slice(0, maxLen - 1)}…`
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+/** Where a Bot-initiated message lands: in-thread/quoted reply to an anchor message, or a plain chat message. */
+interface NewMessageTarget {
+  chatId: string
+  anchorMessageId?: string
+  replyInThread: boolean
 }
 
 /**
@@ -59,6 +74,8 @@ export class BridgeEngine {
   private readonly log: (msg: string) => void
 
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** request_ids whose late complete/fail is being posted, so concurrent retries cannot double-post. */
+  private readonly lateDeliveries = new Set<string>()
 
   constructor(options: BridgeEngineOptions) {
     this.store = options.store
@@ -126,6 +143,7 @@ export class BridgeEngine {
     const requests = this.store.listRequests(50)
     const recentRequests: RequestSummary[] = requests.map((r) => ({
       requestId: r.requestId,
+      kind: r.kind ?? 'request',
       messageId: r.messageId,
       chatId: r.chatId,
       chatType: r.chatType,
@@ -138,14 +156,22 @@ export class BridgeEngine {
       promptSummary: summarize(r.promptText || r.rawText, 80),
       answerPreview: r.finalAnswer ? summarize(r.finalAnswer, 120) : undefined,
       errorMessage: r.errorMessage,
+      deliveredLate: r.deliveredLate,
       createdAt: r.createdAt,
       updatedAt: r.updatedAt
     }))
 
+    let totalRequests = 0
+    let notifications = 0
     let inFlight = 0
     let completed = 0
     let failedOrTimeout = 0
     for (const r of requests) {
+      if (r.kind === 'notify') {
+        notifications++
+        continue
+      }
+      totalRequests++
       if (r.status === 'received' || r.status === 'dispatched') inFlight++
       else if (r.outcome === 'completed') completed++
       else if (r.outcome === 'failed' || r.outcome === 'timeout' || r.status === 'failed' || r.status === 'timeout') {
@@ -167,10 +193,11 @@ export class BridgeEngine {
       ownerPairing: this.store.getOwnerState(),
       recentRequests,
       stats: {
-        totalRequests: requests.length,
+        totalRequests,
         inFlight,
         completed,
         failedOrTimeout,
+        notifications,
         dedupedMessages: this.store.dedupeCount(),
         bindingsCount: this.store.listBindings().length
       }
@@ -410,14 +437,14 @@ export class BridgeEngine {
   }): Promise<CallbackOutcome> {
     await this.store.load()
     const existing = this.store.getRequest(input.requestId)
-    if (!existing) {
+    if (!existing || existing.kind === 'notify') {
       return { ok: false, code: 'not_found', message: `Unknown request_id: ${input.requestId}` }
     }
     if (existing.status === 'posted' || existing.outcome) {
       return {
         ok: false,
         code: 'already_settled',
-        message: `Request ${input.requestId} is already settled (${existing.outcome ?? existing.status})`
+        message: `Request ${input.requestId} is already settled (${existing.outcome ?? existing.status}); send follow-ups with lark_bridge_notify(conversation_key, text).`
       }
     }
 
@@ -451,14 +478,17 @@ export class BridgeEngine {
   async handleBotComplete(input: { requestId: string; answer: string }): Promise<CallbackOutcome> {
     await this.store.load()
     const existing = this.store.getRequest(input.requestId)
-    if (!existing) {
+    if (!existing || existing.kind === 'notify') {
       return { ok: false, code: 'not_found', message: `Unknown request_id: ${input.requestId}` }
+    }
+    if (existing.outcome === 'timeout') {
+      return this.deliverLateResult(existing, 'completed', { finalAnswer: input.answer })
     }
     if (existing.status === 'posted' || existing.outcome) {
       return {
         ok: false,
         code: 'already_settled',
-        message: `Request ${input.requestId} is already settled (${existing.outcome ?? existing.status})`
+        message: `Request ${input.requestId} is already settled (${existing.outcome ?? existing.status}); send follow-ups with lark_bridge_notify(conversation_key, text).`
       }
     }
 
@@ -470,14 +500,17 @@ export class BridgeEngine {
   async handleBotFail(input: { requestId: string; error: string }): Promise<CallbackOutcome> {
     await this.store.load()
     const existing = this.store.getRequest(input.requestId)
-    if (!existing) {
+    if (!existing || existing.kind === 'notify') {
       return { ok: false, code: 'not_found', message: `Unknown request_id: ${input.requestId}` }
+    }
+    if (existing.outcome === 'timeout') {
+      return this.deliverLateResult(existing, 'failed', { errorMessage: input.error })
     }
     if (existing.status === 'posted' || existing.outcome) {
       return {
         ok: false,
         code: 'already_settled',
-        message: `Request ${input.requestId} is already settled (${existing.outcome ?? existing.status})`
+        message: `Request ${input.requestId} is already settled (${existing.outcome ?? existing.status}); send follow-ups with lark_bridge_notify(conversation_key, text).`
       }
     }
 
@@ -493,9 +526,249 @@ export class BridgeEngine {
       return false
     }
     await this.transitionTerminal(requestId, 'timeout', {
-      errorMessage: `等待 ${existing.targetBot} 回调超过 ${this.getSettings().requestTimeoutSec} 秒（request_id: ${requestId}）。请检查 Orca 中该轮运行状态后重试。`
+      errorMessage: `等待 ${existing.targetBot} 回调超过 ${this.getSettings().requestTimeoutSec} 秒（request_id: ${requestId}）。请检查 Orca 中该轮运行状态后重试；若 Bot 稍后回传结果，将以新消息送达。`
     })
     return true
+  }
+
+  /**
+   * Proactive Bot -> Feishu push bound only to the opaque `conversation_key` (no request_id), usable
+   * after complete, timeout, or restart. The persisted binding (storage:own) resolves the chat; the
+   * notify guard re-checks the Owner DM / group allowlist at send time. Logs never include chat_id.
+   */
+  async handleBotNotify(input: { conversationKey: string; text: string }): Promise<CallbackOutcome> {
+    await this.store.load()
+    const binding = this.store.getBinding(input.conversationKey)
+    if (!binding) {
+      return {
+        ok: false,
+        code: 'not_found',
+        message:
+          'Unknown conversation_key: no Feishu conversation is bound to it. Use the conversation_key from a Feishu webhook payload.'
+      }
+    }
+    const decision = this.evaluateNotifyTarget(binding)
+    if (!decision.allowed) {
+      this.log(`notify rejected (${decision.reason}) for ${binding.targetBot} ${binding.chatType} conversation`)
+      return { ok: false, code: 'forbidden', message: decision.message }
+    }
+    const transport = this.getTransport()
+    if (!transport) {
+      return {
+        ok: false,
+        code: 'unavailable',
+        message: 'Feishu transport is not connected; reconnect the Lark Bot bridge in Orca and retry.'
+      }
+    }
+
+    const notifyId = `ntf_${randomUUID()}`
+    const threaded = !binding.threadOrRootId.startsWith('dm:')
+    const card = buildNotifyCard({ botName: binding.targetBot, notifyId, text: input.text })
+    let reply: LarkReplyResult | undefined
+    let errorMessage: string | undefined
+    try {
+      reply = await this.postNewMessage(
+        transport,
+        {
+          chatId: binding.chatId,
+          anchorMessageId: threaded ? binding.lastMessageId : undefined,
+          replyInThread: threaded
+        },
+        card,
+        notifyId
+      )
+    } catch (err) {
+      errorMessage = errorText(err)
+    }
+
+    const at = this.now()
+    await this.store.saveRequest({
+      requestId: notifyId,
+      kind: 'notify',
+      messageId: binding.lastMessageId,
+      chatId: binding.chatId,
+      chatType: binding.chatType,
+      conversationKey: binding.conversationKey,
+      senderOpenId: '',
+      senderName: binding.targetBot,
+      rawText: input.text,
+      promptText: input.text,
+      targetBot: binding.targetBot,
+      status: 'posted',
+      outcome: errorMessage ? 'failed' : 'completed',
+      replyMessageId: reply?.messageId || undefined,
+      repliedInThread: reply?.repliedInThread,
+      progressHistory: [],
+      errorMessage,
+      createdAt: at,
+      updatedAt: at,
+      completedAt: at,
+      postedAt: at,
+      deadlineAt: at
+    })
+    if (!errorMessage) {
+      // Keep actively-notified conversations from aging out of the binding LRU.
+      await this.store.upsertBinding({ ...binding, updatedAt: at })
+    }
+    this.emitSnapshot()
+
+    const where = binding.chatType === 'p2p' ? 'Owner DM' : 'allowlisted group'
+    if (errorMessage) {
+      this.log(`notify ${notifyId} from ${binding.targetBot} to ${where} failed: ${errorMessage}`)
+      return {
+        ok: false,
+        code: 'delivery_failed',
+        message: `Feishu rejected the message: ${errorMessage}`,
+        notify_id: notifyId
+      }
+    }
+    this.log(`notify ${notifyId} from ${binding.targetBot} delivered to ${where}`)
+    return { ok: true, delivery: 'new_message', notify_id: notifyId }
+  }
+
+  private evaluateNotifyTarget(
+    target: Pick<ConversationBinding, 'chatId' | 'chatType' | 'tenantAppScope'>
+  ): NotifyTargetDecision {
+    const settings = this.getSettings()
+    return evaluateNotifyTarget(target, {
+      ownerState: this.store.getOwnerState(),
+      allowedChatIds: parseAllowedChatIds(settings.allowedChatIds),
+      appScope: buildAppScope(settings.domain, settings.appId)
+    })
+  }
+
+  /**
+   * Posts a fresh card into a conversation: an in-thread (or quoted) reply to the anchor message when
+   * there is one, otherwise a plain chat message. Falls back to a plain chat message if the anchor can
+   * no longer be replied to (for example it was recalled).
+   */
+  private async postNewMessage(
+    transport: LarkTransport,
+    target: NewMessageTarget,
+    card: Record<string, unknown>,
+    uuid: string
+  ): Promise<LarkReplyResult> {
+    if (target.anchorMessageId) {
+      try {
+        return await transport.replyCard({
+          messageId: target.anchorMessageId,
+          card,
+          replyInThread: target.replyInThread,
+          uuid: uuid.slice(0, 50)
+        })
+      } catch (err) {
+        this.log(`reply for ${uuid} failed, sending as a new chat message instead: ${errorText(err)}`)
+      }
+    }
+    return transport.sendCard({ chatId: target.chatId, card, uuid: `${uuid}-msg`.slice(0, 50) })
+  }
+
+  /**
+   * complete/fail that arrives after the request already timed out: instead of dropping it, post the
+   * result to the original conversation as a new message (subject to the same notify guard) and tell
+   * the Bot it was delivered that way. Delivered once; later callbacks get `already_settled`.
+   */
+  private async deliverLateResult(
+    existing: BridgeRequestRecord,
+    outcome: 'completed' | 'failed',
+    detail: { finalAnswer?: string; errorMessage?: string }
+  ): Promise<CallbackOutcome> {
+    const requestId = existing.requestId
+    if (this.lateDeliveries.has(requestId)) {
+      return {
+        ok: false,
+        code: 'already_settled',
+        message: `A late result for request ${requestId} is already being delivered.`
+      }
+    }
+    const transport = this.getTransport()
+    if (!transport) {
+      return {
+        ok: false,
+        code: 'unavailable',
+        message: `Request ${requestId} timed out and the Feishu transport is not connected, so the late result was not delivered; retry after reconnecting.`
+      }
+    }
+    const settings = this.getSettings()
+    const decision = this.evaluateNotifyTarget({
+      chatId: existing.chatId,
+      chatType: existing.chatType,
+      tenantAppScope:
+        this.store.getBinding(existing.conversationKey)?.tenantAppScope ??
+        buildAppScope(settings.domain, settings.appId)
+    })
+    if (!decision.allowed) {
+      this.log(`late ${outcome} for ${requestId} rejected (${decision.reason})`)
+      return {
+        ok: false,
+        code: 'forbidden',
+        message: `Request ${requestId} timed out and its conversation can no longer receive messages: ${decision.message}`
+      }
+    }
+
+    this.lateDeliveries.add(requestId)
+    try {
+      const card = buildStageCard({
+        stage: outcome,
+        botName: existing.targetBot,
+        requestId,
+        promptPreview: existing.promptText,
+        progressHistory: existing.progressHistory,
+        finalAnswer: detail.finalAnswer,
+        errorMessage: detail.errorMessage,
+        note: '该请求此前已等待超时，以下是 Bot 稍后回传的结果。'
+      })
+      let reply: LarkReplyResult
+      try {
+        reply = await this.postNewMessage(
+          transport,
+          {
+            chatId: existing.chatId,
+            anchorMessageId: existing.messageId,
+            replyInThread: Boolean(existing.threadId || existing.rootId || existing.chatType === 'group')
+          },
+          card,
+          `${requestId}-late`
+        )
+      } catch (err) {
+        this.log(`late ${outcome} for ${requestId} could not be posted: ${errorText(err)}`)
+        return {
+          ok: false,
+          code: 'delivery_failed',
+          message: `Request ${requestId} timed out and posting the late result to Feishu failed: ${errorText(err)}`
+        }
+      }
+      if (outcome === 'completed') {
+        await transport.addReaction(existing.messageId, 'DONE')
+      }
+
+      const at = this.now()
+      await this.store.updateRequest(requestId, (cur) => ({
+        ...cur,
+        status: 'posted',
+        outcome,
+        finalAnswer: detail.finalAnswer ?? cur.finalAnswer,
+        // The timeout notice no longer describes a completed request.
+        errorMessage: outcome === 'completed' ? undefined : detail.errorMessage,
+        deliveredLate: true,
+        replyMessageId: reply.messageId || cur.replyMessageId,
+        repliedInThread: reply.repliedInThread,
+        completedAt: at,
+        postedAt: at,
+        updatedAt: at
+      }))
+      this.log(`late ${outcome} for ${requestId} delivered as a new Feishu message`)
+      this.emitSnapshot()
+      return {
+        ok: true,
+        delivery: 'new_message',
+        message: `Request ${requestId} had already timed out; the ${
+          outcome === 'completed' ? 'answer' : 'error'
+        } was delivered to the original Feishu conversation as a new message.`
+      }
+    } finally {
+      this.lateDeliveries.delete(requestId)
+    }
   }
 
   /** Deterministic sweep helper (used on timer checks, panel trigger, and unit tests). */

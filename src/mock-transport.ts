@@ -16,6 +16,13 @@ export interface RecordedCardReply {
   uuid?: string
 }
 
+export interface RecordedCardSend {
+  sentMessageId: string
+  chatId: string
+  card: Record<string, unknown>
+  uuid?: string
+}
+
 export interface RecordedCardPatch {
   messageId: string
   card: Record<string, unknown>
@@ -42,11 +49,13 @@ export interface RecordedReaction {
 export class MockLarkTransport implements LarkTransport {
   readonly kind = 'mock' as const
   readonly cardReplies: RecordedCardReply[] = []
+  readonly cardSends: RecordedCardSend[] = []
   readonly cardPatches: RecordedCardPatch[] = []
   readonly textReplies: RecordedTextReply[] = []
   readonly reactions: RecordedReaction[] = []
   readonly failThreadReplyForMessageIds = new Set<string>()
   readonly failPatchForMessageIds = new Set<string>()
+  readonly failReplyForMessageIds = new Set<string>()
 
   private onMessage?: LarkMessageHandler
   private onStatus?: LarkStatusHandler
@@ -113,6 +122,9 @@ export class MockLarkTransport implements LarkTransport {
     replyInThread: boolean
     uuid?: string
   }): Promise<LarkReplyResult> {
+    if (this.failReplyForMessageIds.has(params.messageId)) {
+      throw new Error(`Simulated replyCard failure (message recalled) for ${params.messageId}`)
+    }
     const replyMessageId = `om_card_${++this.seq}`
     const shouldFallback =
       params.replyInThread && this.failThreadReplyForMessageIds.has(params.messageId)
@@ -127,6 +139,21 @@ export class MockLarkTransport implements LarkTransport {
       uuid: params.uuid
     })
     return { messageId: replyMessageId, threadId, repliedInThread }
+  }
+
+  async sendCard(params: {
+    chatId: string
+    card: Record<string, unknown>
+    uuid?: string
+  }): Promise<LarkReplyResult> {
+    const sentMessageId = `om_send_${++this.seq}`
+    this.cardSends.push({
+      sentMessageId,
+      chatId: params.chatId,
+      card: structuredClone(params.card),
+      uuid: params.uuid
+    })
+    return { messageId: sentMessageId, repliedInThread: false }
   }
 
   async patchCard(messageId: string, card: Record<string, unknown>): Promise<void> {

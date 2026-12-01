@@ -30,6 +30,12 @@ export type BridgeRequestStatus =
 
 export type BridgeRequestOutcome = 'completed' | 'failed' | 'timeout'
 
+/**
+ * `request`: a Feishu message that woke an Orca Bot (bound to `request_id`).
+ * `notify`: a proactive Bot -> Feishu push via `lark_bridge_notify` (bound to `conversation_key` only).
+ */
+export type BridgeRecordKind = 'request' | 'notify'
+
 export type FeishuChatType = 'p2p' | 'group'
 
 export type TransportMode = 'auto' | 'direct' | 'node-sdk'
@@ -75,6 +81,8 @@ export interface ProgressEntry {
 
 export interface BridgeRequestRecord {
   requestId: string
+  /** Absent on records persisted before proactive notify existed; treated as `request`. */
+  kind?: BridgeRecordKind
   messageId: string
   chatId: string
   chatType: FeishuChatType
@@ -96,6 +104,8 @@ export interface BridgeRequestRecord {
   progressHistory: ProgressEntry[]
   finalAnswer?: string
   errorMessage?: string
+  /** Set when complete/fail arrived after the request timed out and was posted as a new message. */
+  deliveredLate?: boolean
   createdAt: number
   updatedAt: number
   dispatchedAt?: number
@@ -146,6 +156,7 @@ export interface ConnectionSnapshot {
 
 export interface RequestSummary {
   requestId: string
+  kind: BridgeRecordKind
   messageId: string
   chatId: string
   chatType: FeishuChatType
@@ -158,6 +169,7 @@ export interface RequestSummary {
   promptSummary: string
   answerPreview?: string
   errorMessage?: string
+  deliveredLate?: boolean
   createdAt: number
   updatedAt: number
 }
@@ -167,6 +179,8 @@ export interface BridgeStats {
   inFlight: number
   completed: number
   failedOrTimeout: number
+  /** Proactive `lark_bridge_notify` pushes among the recent records. */
+  notifications: number
   dedupedMessages: number
   bindingsCount: number
 }

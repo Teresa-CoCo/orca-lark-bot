@@ -38,7 +38,7 @@ const TOOLS = [
   {
     name: 'lark_bridge_complete',
     description:
-      'Deliver the final Markdown answer back to the exact Feishu message/thread bound to request_id.',
+      'Deliver the final Markdown answer back to the exact Feishu message/thread bound to request_id. If the request already timed out, the answer is posted to the same conversation as a new message (result reports delivery "new_message").',
     inputSchema: {
       type: 'object',
       properties: {
@@ -51,7 +51,7 @@ const TOOLS = [
   {
     name: 'lark_bridge_fail',
     description:
-      'Mark a Feishu request as failed and surface the error on its bound Feishu card.',
+      'Mark a Feishu request as failed and surface the error on its bound Feishu card. If the request already timed out, the error is posted to the same conversation as a new message.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -60,13 +60,30 @@ const TOOLS = [
       },
       required: ['request_id', 'error']
     }
+  },
+  {
+    name: 'lark_bridge_notify',
+    description:
+      'Proactively send a new Markdown message to the Feishu conversation identified by conversation_key, at any time: no active request_id needed, works after complete, timeout, or plugin restart. Use it to push async results (worker output, scheduled jobs). Only the paired Owner DM and groups still in the allowlist are reachable; unknown or revoked conversation_keys are rejected.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversation_key: {
+          type: 'string',
+          description: 'Opaque conversation_key from an earlier Feishu webhook payload (keep it for later turns).'
+        },
+        text: { type: 'string', description: 'Markdown message to post into that Feishu conversation.' }
+      },
+      required: ['conversation_key', 'text']
+    }
   }
 ]
 
 const ROUTE_BY_TOOL = {
   lark_bridge_report_progress: '/callback/progress',
   lark_bridge_complete: '/callback/complete',
-  lark_bridge_fail: '/callback/fail'
+  lark_bridge_fail: '/callback/fail',
+  lark_bridge_notify: '/callback/notify'
 }
 
 function writeResponse(message) {

@@ -200,7 +200,13 @@ export class BridgeStore {
       await this.load()
       this.requestsMap.set(record.requestId, structuredClone(record))
       if (this.requestsMap.size > MAX_REQUEST_RECORDS) {
-        const ordered = Array.from(this.requestsMap.values()).sort((a, b) => a.createdAt - b.createdAt)
+        // Evict settled records (posted requests, notify pushes) first so a burst of proactive
+        // notifications never pushes an in-flight request out before its Bot callback arrives.
+        const ordered = Array.from(this.requestsMap.values()).sort((a, b) => {
+          const aSettled = a.status === 'posted' ? 0 : 1
+          const bSettled = b.status === 'posted' ? 0 : 1
+          return aSettled - bSettled || a.createdAt - b.createdAt
+        })
         const overflow = ordered.length - MAX_REQUEST_RECORDS
         for (let i = 0; i < overflow; i++) {
           this.requestsMap.delete(ordered[i].requestId)

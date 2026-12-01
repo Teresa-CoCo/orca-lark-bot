@@ -578,6 +578,24 @@ export class FeishuDirectTransport implements LarkTransport {
     })
   }
 
+  async sendCard(params: {
+    chatId: string
+    card: Record<string, unknown>
+    uuid?: string
+  }): Promise<LarkReplyResult> {
+    const data = await this.apiRequest<{ message_id?: string; thread_id?: string }>(
+      'POST',
+      '/open-apis/im/v1/messages?receive_id_type=chat_id',
+      {
+        receive_id: params.chatId,
+        msg_type: 'interactive',
+        content: JSON.stringify(params.card),
+        ...(params.uuid ? { uuid: params.uuid } : {})
+      }
+    )
+    return { messageId: data.message_id ?? '', threadId: data.thread_id, repliedInThread: false }
+  }
+
   async patchCard(messageId: string, card: Record<string, unknown>): Promise<void> {
     await this.apiRequest('PATCH', `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, {
       content: JSON.stringify(card)

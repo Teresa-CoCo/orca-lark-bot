@@ -16,6 +16,11 @@ interface BufferConstructor {
 declare const Buffer: BufferConstructor
 
 declare module 'node:crypto' {
+  export interface Hash {
+    update(data: string): Hash
+    digest(encoding: 'hex'): string
+  }
+  export function createHash(algorithm: 'sha256'): Hash
   export function randomBytes(size: number): Uint8Array & { toString(encoding: 'hex' | 'base64'): string }
   export function randomInt(min: number, max: number): number
   export function randomUUID(): string
