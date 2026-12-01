@@ -49,6 +49,8 @@ function displaySenderName(name: string | undefined): string {
   return clean
 }
 
+type DispatchDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'dispatch' }>
+
 export interface IncomingResult {
   handled: boolean
   reason?: string
@@ -109,7 +111,7 @@ export class BridgeEngine {
   async initialize(): Promise<void> {
     await this.store.load()
     const currentNow = this.now()
-    for (const req of this.store.listRequests()) {
+    for (const req of this.store.listAllRequests()) {
       if (req.status === 'dispatched' || req.status === 'received') {
         if (req.deadlineAt <= currentNow) {
           await this.handleTimeout(req.requestId)
@@ -296,7 +298,29 @@ export class BridgeEngine {
       // Ignored messages (e.g. ordinary group chatter delivered via `im:message.group_msg`)
       // are dropped before touching storage.
       if (decision.action === 'ignore') return { decision, ownerState, claimed: false }
-      if (this.store.hasMessageId(msg.messageId)) return { decision, ownerState, claimed: false }
+      if (this.store.hasMessageId(msg.messageId) || this.store.hasRequestForMessage(msg.messageId)) {
+        return { decision, ownerState, claimed: false }
+      }
+      if (decision.action === 'dispatch') {
+        // ONE durable acceptance decision: the request record itself (it carries `message_id`
+        // and is part of the duplicate check above). It commits before this guard step ends, so
+        // a concurrent redelivery waits for it instead of being ACKed as a duplicate, and a
+        // failed write leaves no claim behind. No intermediate claim can be orphaned by a crash.
+        const accepted = this.buildRequestRecord(msg, decision, settings, ownerState, currentNow)
+        this.preparingRequestIds.add(accepted.record.requestId)
+        try {
+          await this.store.saveRequest(accepted.record)
+        } catch (err) {
+          this.preparingRequestIds.delete(accepted.record.requestId)
+          throw err
+        }
+        // Long-lived dedupe index (outlives request-history pruning). Best-effort: the committed
+        // record already deduplicates redeliveries.
+        await this.store.claimMessageId(msg.messageId, currentNow).catch((err) => {
+          this.log(`dedupe index write failed for message_id=${msg.messageId} (request record dedupes): ${errText(err)}`)
+        })
+        return { decision, ownerState, claimed: true, accepted }
+      }
       // Claim first, owner state second: if the owner write fails the claim is rolled back, so
       // the redelivered event applies the transition (e.g. a failed /pair attempt) exactly once.
       const claimed = await this.store.claimMessageId(msg.messageId, currentNow)
@@ -367,57 +391,9 @@ export class BridgeEngine {
       }
     }
 
-    // Authorized request -> opaque request_id + durable initial record (still Phase 1).
-    const requestId = `req_${randomUUID()}`
-    const targetBot = decision.targetBot
-    const timeoutMs = Math.max(5, settings.requestTimeoutSec) * 1000
-    const conv = buildConversationKey({
-      domain: settings.domain,
-      appId: settings.appId,
-      targetBot,
-      chatId: msg.chatId,
-      chatType: msg.chatType,
-      threadId: msg.threadId,
-      rootId: msg.rootId,
-      messageId: msg.messageId
-    })
-    // Group requests in `owner-dm` mode are answered privately in the Owner DM.
-    const ownerDm = this.ownerDmTargetFor(msg, settings, ownerState)
-    // Only the paired Owner can reach dispatch; real Feishu events carry no display name, and the
-    // raw open_id must never reach the Bot payload.
-    const senderName = msg.senderName?.trim() || 'Owner'
-
-    const record: BridgeRequestRecord = {
-      requestId,
-      messageId: msg.messageId,
-      chatId: msg.chatId,
-      chatType: msg.chatType,
-      rootId: msg.rootId,
-      parentId: msg.parentId,
-      threadId: msg.threadId,
-      conversationKey: conv.conversationKey,
-      senderOpenId: msg.senderOpenId,
-      senderName: senderName,
-      rawText: msg.text,
-      promptText: decision.promptText,
-      targetBot,
-      status: 'received',
-      ownerDm,
-      progressHistory: [],
-      createdAt: currentNow,
-      updatedAt: currentNow,
-      // Provisional (crash recovery only) until dispatch resets it to `dispatchedAt + timeoutMs`.
-      // While this process prepares the request it is in `preparingRequestIds` and cannot time out.
-      deadlineAt: currentNow + CONTEXT_LIMITS.timeoutMs + timeoutMs
-    }
-    this.preparingRequestIds.add(requestId)
-    try {
-      await this.store.saveRequest(record)
-    } catch (err) {
-      this.preparingRequestIds.delete(requestId)
-      await this.releaseClaim(msg.messageId)
-      throw err
-    }
+    // Authorized request: its record was durably accepted inside the guard step above.
+    const { record, conv, timeoutMs } = gate.accepted!
+    const { requestId, targetBot } = record
     const existingBinding = this.store.getBinding(conv.conversationKey)
     await this.store
       .upsertBinding({
@@ -441,10 +417,59 @@ export class BridgeEngine {
     return { completion }
   }
 
+  /** Builds the initial `received` record (opaque request_id) for an authorized request. */
+  private buildRequestRecord(
+    msg: LarkIncomingMessage,
+    decision: DispatchDecision,
+    settings: BridgeSettings,
+    ownerState: OwnerPairingState,
+    currentNow: number
+  ): { record: BridgeRequestRecord; conv: ReturnType<typeof buildConversationKey>; timeoutMs: number } {
+    const targetBot = decision.targetBot
+    const timeoutMs = Math.max(5, settings.requestTimeoutSec) * 1000
+    const conv = buildConversationKey({
+      domain: settings.domain,
+      appId: settings.appId,
+      targetBot,
+      chatId: msg.chatId,
+      chatType: msg.chatType,
+      threadId: msg.threadId,
+      rootId: msg.rootId,
+      messageId: msg.messageId
+    })
+    const record: BridgeRequestRecord = {
+      requestId: `req_${randomUUID()}`,
+      messageId: msg.messageId,
+      chatId: msg.chatId,
+      chatType: msg.chatType,
+      rootId: msg.rootId,
+      parentId: msg.parentId,
+      threadId: msg.threadId,
+      conversationKey: conv.conversationKey,
+      senderOpenId: msg.senderOpenId,
+      // Only the paired Owner can reach dispatch; real Feishu events carry no display name, and
+      // the raw open_id must never reach the Bot payload.
+      senderName: msg.senderName?.trim() || 'Owner',
+      rawText: msg.text,
+      promptText: decision.promptText,
+      targetBot,
+      status: 'received',
+      // Group requests in `owner-dm` mode are answered privately in the Owner DM.
+      ownerDm: this.ownerDmTargetFor(msg, settings, ownerState),
+      progressHistory: [],
+      createdAt: currentNow,
+      updatedAt: currentNow,
+      // Provisional (crash recovery only) until dispatch resets it to `dispatchedAt + timeoutMs`.
+      // While this process prepares the request it is in `preparingRequestIds` and cannot time out.
+      deadlineAt: currentNow + CONTEXT_LIMITS.timeoutMs + timeoutMs
+    }
+    return { record, conv, timeoutMs }
+  }
+
   /** Phase 2 of an accepted request: Feishu acknowledgement, context lookup, Bot dispatch. */
   private async prepareAndDispatch(input: {
     msg: LarkIncomingMessage
-    decision: Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'dispatch' }>
+    decision: DispatchDecision
     record: BridgeRequestRecord
     transport: LarkTransport | null
     timeoutMs: number
@@ -550,6 +575,10 @@ export class BridgeEngine {
         updatedAt: dispatchedAt
       }))
       this.scheduleTimeout(requestId, timeoutMs)
+      // Dispatch is committed and its response timer armed: preparation is over. Releasing the
+      // guard before the cosmetic PATCH below means a timer firing meanwhile queues behind this
+      // lock and settles the request, instead of being swallowed as "still preparing".
+      this.preparingRequestIds.delete(requestId)
       if (wasReceived && updated?.progressMessageId && transport) {
         const workingCard = this.buildCard(updated, {
           stage: 'processing',
@@ -641,7 +670,7 @@ export class BridgeEngine {
   async flushPendingDeliveries(): Promise<string[]> {
     await this.store.load()
     const delivered: string[] = []
-    for (const req of this.store.listRequests()) {
+    for (const req of this.store.listAllRequests()) {
       if (!req.outcome || req.status === 'posted') continue
       const res = await this.withRequestLock(req.requestId, async () => {
         const current = this.store.getRequest(req.requestId)
@@ -659,7 +688,7 @@ export class BridgeEngine {
     await this.store.load()
     const checkNow = nowOverride ?? this.now()
     const timedOutIds: string[] = []
-    for (const req of this.store.listRequests()) {
+    for (const req of this.store.listAllRequests()) {
       if ((req.status === 'received' || req.status === 'dispatched') && req.deadlineAt <= checkNow) {
         const didTimeout = await this.handleTimeout(req.requestId)
         if (didTimeout) timedOutIds.push(req.requestId)

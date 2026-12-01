@@ -8,6 +8,7 @@ import {
   UNTRUSTED_CONTEXT_CLOSE,
   UNTRUSTED_CONTEXT_OPEN
 } from './lark/message-context'
+import { FeishuNodeSdkTransport } from './lark/node-sdk-transport'
 import { MockLarkTransport } from './mock-transport'
 import type { OwnerPairingState } from './types'
 import * as main from './worker'
@@ -360,4 +361,89 @@ test('R2-P1-2: a transport-managed reconnect (error -> connected) flushes undeli
   assert.equal(controller.store.getRequest(reqId)?.status, 'posted')
   assert.equal(transport.cardPatches.length, patchesBefore + 1)
   assert.match(JSON.stringify(transport.cardPatches.at(-1)?.card), /FINAL_RC/)
+})
+
+test('R3-P1-2: SDK publishes connected only at the real handshake (onReady), which flushes pending answers', async () => {
+  const replies: string[] = []
+  let ws: { onReady?: () => void; onReconnecting?: () => void; onReconnected?: () => void } = {}
+  class Client {
+    request = async (req: { method: string; url: string }) => {
+      if (req.url === '/open-apis/bot/v3/info') return { code: 0, bot: { open_id: 'ou_bot_demo', app_name: 'Rotta' } }
+      if (req.url.endsWith('/reply')) {
+        replies.push(req.url)
+        return { code: 0, data: { message_id: `om_reply_${replies.length}` } }
+      }
+      return { code: 0, data: {} }
+    }
+  }
+  class EventDispatcher {
+    register() {
+      return this
+    }
+  }
+  class WSClient {
+    constructor(opts: typeof ws) {
+      ws = opts
+    }
+    async start() {} // SDK 1.77.0: launches reConnect(true) and returns before any handshake
+  }
+  const sdk = new FeishuNodeSdkTransport(
+    { Client, EventDispatcher, WSClient } as unknown as ConstructorParameters<typeof FeishuNodeSdkTransport>[0],
+    { appId: 'cli_team_app', appSecret: 'sec_test_123', domain: 'https://open.feishu.cn' }
+  )
+  const now = 1_795_666_800_000
+  setWorkerTestOverrides({
+    createTransport: async () => sdk,
+    createDispatcher: () => ({ dispatch: async () => ({ accepted: true, statusCode: 200, attempts: 1 }) }),
+    startCallbackServer: false,
+    now: () => now
+  })
+  const pending = (id: string, createdAt: number) => ({
+    requestId: id,
+    messageId: `om_${id}`,
+    chatId: 'oc_owner_dm',
+    chatType: 'p2p',
+    conversationKey: 'k',
+    senderOpenId: 'ou_owner',
+    rawText: 'x',
+    promptText: 'x',
+    targetBot: 'Rotta',
+    status: 'completed',
+    outcome: 'completed',
+    finalAnswer: 'PENDING_ANSWER',
+    deliveryError: 'offline',
+    progressHistory: [],
+    createdAt,
+    updatedAt: createdAt,
+    deadlineAt: now + 60_000
+  })
+  const host = mockHost({
+    settings: { appId: 'cli_team_app', domain: 'https://open.feishu.cn', targetBot: 'Rotta', webhookUrl: 'https://orca.local/webhook/rotta', autoConnect: true },
+    secrets: { [SECRET_APP_SECRET]: 'sec_test_123' },
+    storage: {
+      'bridge:owner:v1': { ownerOpenId: 'ou_owner', ownerDmChatId: 'oc_owner_dm', pairedAt: now - 1000 },
+      'bridge:requests:v1': [pending('req_a', now - 2)] as never
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  const controller = getActiveBridgeController()
+  assert.ok(controller)
+  const settle = () => new Promise((r) => setTimeout(r, 10))
+  await settle()
+  assert.equal((await worker.request('bridge.getSnapshot')).connection.state, 'connecting', 'start() returning is not a handshake')
+  assert.equal(replies.length, 0, 'no delivery attempt before the handshake')
+
+  ws.onReady?.() // first successful handshake (possibly after failed startup attempts)
+  await settle()
+  assert.equal((await worker.request('bridge.getSnapshot')).connection.state, 'connected')
+  assert.equal(replies.length, 1)
+  assert.equal(controller.store.getRequest('req_a')?.status, 'posted')
+
+  // Later disconnect / recovery flushes again.
+  await controller.store.saveRequest(pending('req_b', now - 1) as never)
+  ws.onReconnecting?.()
+  ws.onReconnected?.()
+  await settle()
+  assert.equal(replies.length, 2)
+  assert.equal(controller.store.getRequest('req_b')?.status, 'posted')
 })

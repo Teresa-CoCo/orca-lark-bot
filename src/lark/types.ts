@@ -74,6 +74,8 @@ export function fallbackReplyUuid(uuid: string | undefined): string | undefined 
 
 /** Default deadline for one Feishu HTTP operation (auth, send, patch, lookup, bot info). */
 export const FEISHU_HTTP_TIMEOUT_MS = 10_000
+/** Tighter budget for the startup identity lookup (`bot/v3/info`) on both adapters. */
+export const BOT_INFO_TIMEOUT_MS = 5_000
 
 /**
  * Resolves once the event is durably accepted (Phase 1: guard, dedupe claim, request record; no

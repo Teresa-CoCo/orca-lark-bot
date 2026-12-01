@@ -20,7 +20,7 @@ import type {
   LarkTransport,
   LarkTransportStatus
 } from './types'
-import { FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid } from './types'
+import { BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid } from './types'
 
 /** Combines the caller's cancellation with a per-request deadline so no Feishu call can hang. */
 function withDeadline(signal: AbortSignal | undefined, ms = FEISHU_HTTP_TIMEOUT_MS): AbortSignal {
@@ -484,9 +484,12 @@ export class FeishuDirectTransport implements LarkTransport {
   }
 
   private async fetchBotInfo(): Promise<LarkBotInfo> {
+    // Same 5 s identity budget as the SDK adapter (combined with the default deadline in apiRequest).
     const data = await this.apiRequest<{ bot?: { open_id?: string; app_name?: string } }>(
       'GET',
-      '/open-apis/bot/v3/info'
+      '/open-apis/bot/v3/info',
+      undefined,
+      AbortSignal.timeout(BOT_INFO_TIMEOUT_MS)
     )
     return {
       openId: data.bot?.open_id,

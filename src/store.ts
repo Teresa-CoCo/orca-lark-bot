@@ -215,6 +215,25 @@ export class BridgeStore {
     return rec ? structuredClone(rec) : undefined
   }
 
+  /** Whether an accepted request record exists for this Feishu `message_id` (durable acceptance). */
+  hasRequestForMessage(messageId: string): boolean {
+    for (const rec of this.requestsMap.values()) {
+      if (rec.messageId === messageId) return true
+    }
+    return false
+  }
+
+  /**
+   * Every persisted request, oldest first, with no display cap: used for recovery (startup
+   * reconciliation, delivery flush, timeout sweeps), which must never skip older records.
+   */
+  listAllRequests(): BridgeRequestRecord[] {
+    return Array.from(this.requestsMap.values())
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((item) => structuredClone(item))
+  }
+
+  /** Newest-first history, capped for display. */
   listRequests(limit = MAX_REQUEST_RECORDS): BridgeRequestRecord[] {
     return Array.from(this.requestsMap.values())
       .sort((a, b) => b.createdAt - a.createdAt)

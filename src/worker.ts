@@ -444,10 +444,8 @@ export class BridgeWorkerController {
       this.transportStatus = transport.getStatus()
       this.engine.emitSnapshot()
       // Terminal results that could not be posted while offline (e.g. timeouts recovered during
-      // startup, before any transport existed) are delivered now.
-      await this.engine.flushPendingDeliveries().catch((err) => {
-        this.orca.log(`pending delivery flush failed: ${err instanceof Error ? err.message : String(err)}`)
-      })
+      // startup, before any transport existed) are flushed by `applyTransportStatus` when the
+      // transport reports its first real handshake (`connected`), which may be after `start()`.
       return { ok: true, state: this.transportStatus.state }
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err)

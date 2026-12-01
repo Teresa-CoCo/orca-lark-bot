@@ -282,9 +282,10 @@ export async function buildMessageContext(params: {
   } else {
     ctx = { ...result }
   }
-  // Strict combined code-point budget across both blocks (quoted first, forwarded gets the rest).
+  // Strict combined code-point budget across both blocks (quoted first, forwarded gets the rest),
+  // counting the newline that joins them in the serialized reference content.
   if (ctx.quoted && ctx.forwarded) {
-    const remaining = CONTEXT_LIMITS.maxRunesTotal - Array.from(ctx.quoted).length
+    const remaining = CONTEXT_LIMITS.maxRunesTotal - Array.from(ctx.quoted).length - 1
     ctx.forwarded = remaining > 0 ? truncateRunes(ctx.forwarded, remaining) : undefined
   }
   return ctx

@@ -14,7 +14,8 @@ import {
   expandMergeForward,
   fetchQuotedMessage,
   OWNER_REQUEST_HEADER,
-  UNTRUSTED_CONTEXT_CLOSE
+  UNTRUSTED_CONTEXT_CLOSE,
+  UNTRUSTED_CONTEXT_OPEN
 } from './lark/message-context'
 import { createSafeSdkLogger, FeishuNodeSdkTransport } from './lark/node-sdk-transport'
 import { fallbackReplyUuid, type LarkIncomingMessage, type LarkMessageItem, type LarkTransport } from './lark/types'
@@ -228,11 +229,16 @@ test('P1-4: SDK logger redacts secrets / URLs / objects; webhook errors never ec
 
 test('P1-5: failed storage writes stay retryable; panel owner ops share the guard queue', async () => {
   const h = await harness()
-  // Dedupe write fails -> the id is NOT claimed, so Feishu's redelivery is processed.
-  h.storage.rejectNextFor = STORAGE_KEYS.dedupe
+  // Request (acceptance) write fails -> nothing is claimed, so Feishu's redelivery is processed.
+  h.storage.rejectNextFor = STORAGE_KEYS.requests
   await assert.rejects(h.engine.handleIncomingMessage(groupMsg('om_retry')))
   assert.equal(h.store.hasMessageId('om_retry'), false)
   assert.equal((await h.engine.handleIncomingMessage(groupMsg('om_retry'))).reason, 'dispatched')
+  // Only the long-lived dedupe index write fails -> still accepted; the record dedupes redelivery.
+  h.storage.rejectNextFor = STORAGE_KEYS.dedupe
+  assert.equal((await h.engine.handleIncomingMessage(groupMsg('om_idx'))).reason, 'dispatched')
+  assert.equal(h.store.hasMessageId('om_idx'), false)
+  assert.equal((await h.engine.handleIncomingMessage(groupMsg('om_idx'))).reason, 'duplicate_message')
 
   // Owner write fails -> memory keeps the persisted state.
   h.storage.rejectNextFor = STORAGE_KEYS.owner
@@ -656,11 +662,11 @@ function heldSendCard(t: MockLarkTransport): { release: () => void } {
   return gate
 }
 
-test('R2-P1-1: Phase 1 is local and durable; a failed record write releases the claim for redelivery', async () => {
+test('R2-P1-1: Phase 1 is local and durable; a failed record write leaves no claim, so redelivery is processed', async () => {
   const h = await harness()
   h.storage.rejectNextFor = STORAGE_KEYS.requests
   await assert.rejects(h.engine.acceptIncomingMessage(groupMsg('om_p1')))
-  assert.equal(h.store.hasMessageId('om_p1'), false, 'claim rolled back')
+  assert.equal(h.store.hasMessageId('om_p1'), false, 'no claim without an accepted record')
   assert.equal(h.store.listRequests().length, 0)
   assert.equal(h.transport.sentCards.length + h.dispatched.length, 0, 'no network work for an unaccepted event')
   assert.equal((await h.engine.handleIncomingMessage(groupMsg('om_p1'))).reason, 'dispatched')
@@ -946,4 +952,210 @@ test('R2-P2: bot name and combined context are bounded; P2P ids are masked in th
   assert.equal(snap.includes(OWNER_DM), false, 'no raw P2P chat id in the public snapshot')
   assert.equal(h.store.listRequests().find((r) => r.messageId === 'om_dm_mask')?.chatId, OWNER_DM, 'internal record keeps the real id')
   h.engine.dispose()
+})
+
+// ---------------------------------------------------------------------------------------------
+// Round-3 review findings.
+
+const settledWithin = (p: Promise<unknown>, ms: number) =>
+  Promise.race([p.then(() => 'resolved', () => 'rejected'), new Promise((r) => setTimeout(() => r('pending'), ms))])
+
+test('R3-P1-1: a redelivery during a stalled acceptance write waits for that single durable decision', async () => {
+  const h = await harness()
+  const recordsFor = (id: string) => h.store.listAllRequests().filter((r) => r.messageId === id).length
+
+  // Stalled write that then FAILS: the retry is not ACKed as a duplicate; it becomes the accepted one.
+  let release!: () => void
+  h.storage.holdNext = new Promise<void>((r) => (release = r))
+  h.storage.rejectNextFor = STORAGE_KEYS.requests
+  const first = h.engine.acceptIncomingMessage(groupMsg('om_stall'))
+  await tick()
+  const retry = h.engine.acceptIncomingMessage(groupMsg('om_stall'))
+  assert.equal(await settledWithin(retry, 20), 'pending', 'no ACK for the retry while acceptance is pending')
+  release()
+  await assert.rejects(first)
+  assert.equal((await (await retry).completion).reason, 'dispatched')
+  assert.equal(recordsFor('om_stall'), 1)
+  assert.equal(h.store.hasMessageId('om_stall'), true)
+
+  // Stalled write that SUCCEEDS: the retry is a duplicate only once the record is durable.
+  h.storage.holdNext = new Promise<void>((r) => (release = r))
+  const ok = h.engine.acceptIncomingMessage(groupMsg('om_stall_ok'))
+  await tick()
+  const dup = h.engine.acceptIncomingMessage(groupMsg('om_stall_ok'))
+  assert.equal(await settledWithin(dup, 20), 'pending')
+  assert.equal(recordsFor('om_stall_ok'), 0)
+  release()
+  assert.equal((await (await ok).completion).reason, 'dispatched')
+  assert.equal((await (await dup).completion).reason, 'duplicate_message')
+  assert.equal(recordsFor('om_stall_ok'), 1)
+
+  // Crash right after the acceptance write (dedupe index never written): a restarted engine still
+  // treats the redelivery as a duplicate of the one persisted request, never as an orphan claim.
+  h.storage.rejectNextFor = STORAGE_KEYS.dedupe
+  assert.equal((await h.engine.handleIncomingMessage(groupMsg('om_crash'))).reason, 'dispatched')
+  const store2 = new BridgeStore({
+    get: async (k) => h.data.get(k) ?? null,
+    set: async (k, v) => void h.data.set(k, v),
+    delete: async () => undefined
+  })
+  const engine2 = new BridgeEngine({
+    store: store2,
+    hasAppSecret: () => true,
+    getSettings: () => settings(),
+    getTransport: () => h.transport,
+    getConnectionSnapshot: () => h.transport.getStatus(),
+    getDispatcher: () => ({ dispatch: async () => ({ accepted: true, attempts: 1 }) }),
+    now: () => h.clock.now
+  })
+  await engine2.initialize()
+  assert.equal(store2.hasMessageId('om_crash'), false)
+  assert.equal((await engine2.handleIncomingMessage(groupMsg('om_crash'))).reason, 'duplicate_message')
+  assert.equal(store2.listAllRequests().filter((r) => r.messageId === 'om_crash').length, 1)
+  engine2.dispose()
+  h.engine.dispose()
+})
+
+test('R3-P1-4: recovery covers the whole backlog, not only the newest 200 records', async () => {
+  const h = await harness({ settings: { groupReplyMode: 'in-place' } })
+  const base: Omit<BridgeRequestRecord, 'requestId' | 'messageId' | 'status' | 'createdAt' | 'deadlineAt'> = {
+    chatId: 'oc_dm',
+    chatType: 'p2p',
+    conversationKey: 'k',
+    senderOpenId: OWNER,
+    rawText: 'x',
+    promptText: 'x',
+    targetBot: 'Agent',
+    progressHistory: [],
+    updatedAt: 0
+  }
+  await h.store.saveRequest({ ...base, requestId: 'req_old_received', messageId: 'om_old_r', status: 'received', createdAt: 0, deadlineAt: 1 })
+  await h.store.saveRequest({ ...base, requestId: 'req_old_dispatched', messageId: 'om_old_d', status: 'dispatched', createdAt: 1, deadlineAt: 2 })
+  for (let i = 0; i < 201; i++) {
+    await h.store.saveRequest({
+      ...base,
+      requestId: `req_ans_${i}`,
+      messageId: `om_ans_${i}`,
+      status: 'completed',
+      outcome: 'completed',
+      finalAnswer: `A${i}`,
+      deliveryError: 'offline',
+      createdAt: 10 + i,
+      deadlineAt: Number.MAX_SAFE_INTEGER
+    })
+  }
+  assert.equal(h.store.listRequests().length, 200, 'display queries keep their cap')
+
+  await h.engine.initialize() // startup reconciliation reaches the oldest overdue record
+  assert.equal(h.store.getRequest('req_old_received')?.outcome, 'timeout')
+  assert.equal(h.store.getRequest('req_old_dispatched')?.outcome, 'timeout')
+  const delivered = await h.engine.flushPendingDeliveries()
+  assert.equal(delivered.length, 201)
+  assert.ok(delivered.includes('req_ans_0'), 'the oldest undelivered answer is delivered')
+  assert.equal(h.store.listAllRequests().filter((r) => r.status !== 'posted').length, 0)
+
+  // Sweeps are exhaustive as well: 205 newer undelivered answers (never pruned, never swept) push
+  // an old overdue request out of the 200-record display window.
+  for (let i = 0; i < 205; i++) {
+    await h.store.saveRequest({
+      ...base,
+      requestId: `req_new_${i}`,
+      messageId: `om_new_${i}`,
+      status: 'completed',
+      outcome: 'completed',
+      finalAnswer: `B${i}`,
+      deliveryError: 'offline',
+      createdAt: 1000 + i,
+      deadlineAt: 0
+    })
+  }
+  await h.store.saveRequest({ ...base, requestId: 'req_old_overdue', messageId: 'om_old_o', status: 'dispatched', createdAt: 5, deadlineAt: 3 })
+  assert.equal(h.store.listRequests().some((r) => r.requestId === 'req_old_overdue'), false, 'outside the display window')
+  assert.deepEqual(await h.engine.sweepTimeouts(), ['req_old_overdue'])
+  h.engine.dispose()
+})
+
+test('R3-P1-7: a slow post-dispatch card PATCH cannot swallow the response timeout', async () => {
+  const h = await harness({ settings: { requestTimeoutSec: 5 } })
+  let enter!: () => void
+  const entered = new Promise<void>((r) => (enter = r))
+  let release!: () => void
+  const held = new Promise<void>((r) => (release = r))
+  const original = h.transport.patchCard.bind(h.transport)
+  let first = true
+  h.transport.patchCard = async (id, card) => {
+    if (first) {
+      first = false
+      enter()
+      await held // the processing-card PATCH takes 5.3 s
+    }
+    return original(id, card)
+  }
+  const accepted = await h.engine.acceptIncomingMessage(groupMsg('om_slow_patch'))
+  await entered
+  const id = h.dispatched[0].request_id
+  assert.equal(h.store.getRequest(id)?.status, 'dispatched')
+  h.clock.now += 5_300
+  const fired = h.engine.handleTimeout(id) // the armed 5 s timer firing mid-PATCH
+  release()
+  assert.equal(await fired, true, 'not dropped as "still preparing"')
+  assert.equal((await accepted.completion).reason, 'dispatched')
+  assert.equal(h.store.getRequest(id)?.outcome, 'timeout')
+  h.engine.dispose()
+})
+
+test('R3-P1-6: direct bot/v3/info runs under the 5 s identity budget', async () => {
+  const original = AbortSignal.timeout
+  const budgets = new Map<number, AbortController>()
+  AbortSignal.timeout = (ms: number) => {
+    const c = new AbortController()
+    budgets.set(ms, c)
+    return c.signal
+  }
+  try {
+    let lookupStarted!: () => void
+    const started = new Promise<void>((r) => (lookupStarted = r))
+    const direct = new FeishuDirectTransport({
+      appId: 'cli_x',
+      appSecret: 's',
+      domain: 'https://open.feishu.cn',
+      fetchImpl: (async (url: string | URL, init?: RequestInit) => {
+        if (String(url).endsWith('/tenant_access_token/internal')) {
+          return new Response(JSON.stringify({ code: 0, tenant_access_token: 't-1', expire: 7200 }))
+        }
+        assert.ok(String(url).endsWith('/open-apis/bot/v3/info'))
+        lookupStarted()
+        return new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('identity lookup aborted'))))
+      }) as typeof fetch
+    })
+    const info = (direct as unknown as { fetchBotInfo(): Promise<unknown> }).fetchBotInfo()
+    await started
+    assert.ok(budgets.has(5_000), 'a 5 s identity deadline is applied')
+    budgets.get(5_000)!.abort()
+    await assert.rejects(info, /identity lookup aborted/)
+  } finally {
+    AbortSignal.timeout = original
+  }
+})
+
+test('R3-P2: serialized reference content (blocks + joining newline) stays within 6,000 code points', async () => {
+  const t = new MockLarkTransport()
+  const many = (root: string, n: number): LarkMessageItem[] => [
+    { messageId: root, msgType: 'merge_forward', content: '{}', createTimeMs: 0 },
+    ...Array.from({ length: n }, (_, i) => ({
+      messageId: `${root}_${i}`,
+      msgType: 'text',
+      content: JSON.stringify({ text: '界'.repeat(490) }),
+      createTimeMs: i + 1,
+      senderId: 'ou_x',
+      upperMessageId: root
+    }))
+  ]
+  t.messageLookup.set('qroot', many('qroot', 8))
+  t.messageLookup.set('froot', many('froot', 30))
+  const ctx = await buildMessageContext({ transport: t, msg: groupMsg('froot', { parentId: 'qroot', messageType: 'merge_forward' }) })
+  assert.ok(ctx.quoted && ctx.forwarded, 'both blocks present')
+  const lines = composePromptWithContext('', ctx, true).split('\n')
+  const content = lines.slice(lines.indexOf(UNTRUSTED_CONTEXT_OPEN) + 1, lines.indexOf(UNTRUSTED_CONTEXT_CLOSE)).join('\n')
+  assert.equal(Array.from(content).length, CONTEXT_LIMITS.maxRunesTotal)
 })

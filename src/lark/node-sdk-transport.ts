@@ -11,10 +11,7 @@ import type {
   LarkTransport,
   LarkTransportStatus
 } from './types'
-import { FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid } from './types'
-
-/** Startup identity lookup is bounded tighter so it cannot hold up the WebSocket. */
-const BOT_INFO_TIMEOUT_MS = 5_000
+import { BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid } from './types'
 
 interface SdkResponse<T> {
   code?: number
@@ -274,14 +271,17 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       appSecret: this.appSecret,
       domain: this.domain,
       logger: this.logger,
-      // SDK-managed reconnects surface as state transitions, so the worker can flush pending
-      // terminal deliveries when the connection actually recovers.
+      // SDK 1.77.0: `start()` only launches the first connect attempt (`reConnect(true)`, not
+      // awaited) and returns with no socket yet. The first established handshake, including one
+      // reached after startup retries, fires `onReady`; losing an established connection fires
+      // `onReconnecting`, then `onReconnected` on recovery. `connected` is published only from
+      // those two readiness callbacks, so the worker flushes on the real handshake.
+      onReady: () => this.setStatus({ state: 'connected', since: Date.now(), error: undefined }),
       onReconnecting: () => this.setStatus({ state: 'connecting', since: Date.now() }),
       onReconnected: () => this.setStatus({ state: 'connected', since: Date.now(), error: undefined }),
       onError: (err: Error) => this.setStatus({ state: 'error', since: Date.now(), error: err.message })
     })
     await this.wsClient.start({ eventDispatcher: dispatcher })
-    this.setStatus({ state: 'connected', since: Date.now(), error: undefined })
   }
 
   async stop(): Promise<void> {

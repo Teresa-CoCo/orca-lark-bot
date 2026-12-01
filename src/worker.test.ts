@@ -629,6 +629,10 @@ test('supports /<BotName> case-insensitive multi-bot routing, boundary guards, p
   const worker2 = await mountWorker(main, { host })
   const ctrl = getActiveBridgeController()
   assert.ok(ctrl)
+  // Delivery is flushed by the transport's `connected` transition (asynchronous to mount).
+  for (let i = 0; i < 20 && ctrl.store.getRequest(pendingReqId)?.status !== 'posted'; i++) {
+    await new Promise((r) => setTimeout(r, 5))
+  }
   const reconciled = ctrl.store.getRequest(pendingReqId)
   assert.equal(reconciled?.status, 'posted')
   assert.equal(reconciled?.outcome, 'timeout')
