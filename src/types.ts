@@ -108,6 +108,8 @@ export interface BridgeRequestRecord {
   progressHistory: ProgressEntry[]
   finalAnswer?: string
   errorMessage?: string
+  /** Set while a terminal result could not be delivered to Feishu yet (retried on reconnect). */
+  deliveryError?: string
   createdAt: number
   updatedAt: number
   dispatchedAt?: number
@@ -144,6 +146,16 @@ export interface OwnerPairingState {
   pendingCode?: PendingPairingCode
 }
 
+/**
+ * Masks a Feishu id (open_id / chat_id) for display surfaces such as the panel snapshot:
+ * keeps the type prefix and last 4 characters (`ou_…f3a9`).
+ */
+export function maskFeishuId(id: string | undefined): string | undefined {
+  if (!id) return id
+  const prefix = /^[a-z]{2}_/i.test(id) ? id.slice(0, 3) : ''
+  return `${prefix}…${id.slice(-4)}`
+}
+
 export interface ConnectionSnapshot {
   state: ConnectionState
   since: number
@@ -171,6 +183,7 @@ export interface RequestSummary {
   promptSummary: string
   answerPreview?: string
   errorMessage?: string
+  deliveryError?: string
   createdAt: number
   updatedAt: number
 }

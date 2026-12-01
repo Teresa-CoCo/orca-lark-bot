@@ -94,6 +94,27 @@ export function formatErrorWithCause(err: unknown): string {
   return parts.join(' | ') || 'unknown error'
 }
 
+/**
+ * Extracts only a short machine-readable `code` / `error` token from a webhook error body.
+ * Free-form remote text is never surfaced: a proxy may echo path-only secret webhook routes.
+ */
+async function safeErrorCode(res: Response): Promise<string | undefined> {
+  const text = await res.text().catch(() => '')
+  let body: unknown
+  try {
+    body = JSON.parse(text.slice(0, 4096))
+  } catch {
+    return undefined
+  }
+  if (!body || typeof body !== 'object') return undefined
+  const rec = body as { code?: unknown; error?: unknown }
+  for (const candidate of [rec.code, rec.error]) {
+    const token = typeof candidate === 'number' ? String(candidate) : candidate
+    if (typeof token === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(token)) return token
+  }
+  return undefined
+}
+
 function isRetryableHttpStatus(status: number): boolean {
   return status === 408 || status === 429 || (status >= 500 && status <= 599)
 }
@@ -179,8 +200,8 @@ export class OrcaWebhookDispatcher implements BotDispatcher {
         }
 
         lastStatusCode = res.status
-        const snippet = sanitizeUrlFromText((await res.text().catch(() => '')).slice(0, 200))
-        lastError = `Orca Webhook 返回 HTTP ${res.status}${snippet ? `: ${snippet}` : ''}`
+        const code = await safeErrorCode(res)
+        lastError = `Orca Webhook 返回 HTTP ${res.status}${code ? ` (code=${code})` : ''}`
 
         if (!isRetryableHttpStatus(res.status)) {
           this.log(

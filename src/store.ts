@@ -108,26 +108,32 @@ export class BridgeStore {
     this.loaded = true
   }
 
-  /** Atomically checks & records `messageId`. Returns `true` if newly claimed, `false` if duplicate. */
+  /**
+   * Atomically checks & records `messageId`. Returns `true` if newly claimed, `false` if duplicate.
+   * The claim is written durably before it is published in memory, so a failed write leaves the
+   * id unclaimed and a Feishu redelivery is still processed.
+   */
   async claimMessageId(messageId: string, now: number): Promise<boolean> {
     return this.enqueue(async () => {
       await this.load()
       if (this.dedupeMap.has(messageId)) {
         return false
       }
-      this.dedupeMap.set(messageId, now)
-      if (this.dedupeMap.size > MAX_DEDUPE_ENTRIES) {
-        const entries = Array.from(this.dedupeMap.entries()).sort((a, b) => a[1] - b[1])
+      const next = new Map(this.dedupeMap)
+      next.set(messageId, now)
+      if (next.size > MAX_DEDUPE_ENTRIES) {
+        const entries = Array.from(next.entries()).sort((a, b) => a[1] - b[1])
         const overflow = entries.length - MAX_DEDUPE_ENTRIES
         for (let i = 0; i < overflow; i++) {
-          this.dedupeMap.delete(entries[i][0])
+          next.delete(entries[i][0])
         }
       }
-      const serialized: DedupeEntry[] = Array.from(this.dedupeMap.entries()).map(([id, seenAt]) => ({
+      const serialized: DedupeEntry[] = Array.from(next.entries()).map(([id, seenAt]) => ({
         messageId: id,
         seenAt
       }))
       await this.storage.set(STORAGE_KEYS.dedupe, toPlainJson(serialized))
+      this.dedupeMap = next
       return true
     })
   }
@@ -147,9 +153,11 @@ export class BridgeStore {
   async saveOwnerState(nextState: OwnerPairingState): Promise<OwnerPairingState> {
     return this.enqueue(async () => {
       await this.load()
-      this.ownerState = structuredClone(nextState)
-      await this.storage.set(STORAGE_KEYS.owner, toPlainJson(this.ownerState))
-      return structuredClone(this.ownerState)
+      // Durable first: a failed write keeps memory on the previous (still persisted) owner state.
+      const next = structuredClone(nextState)
+      await this.storage.set(STORAGE_KEYS.owner, toPlainJson(next))
+      this.ownerState = next
+      return structuredClone(next)
     })
   }
 

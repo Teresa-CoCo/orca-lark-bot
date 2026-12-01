@@ -58,9 +58,10 @@ export function extractPairingAttempt(text: string): string | null {
  */
 export function extractBotRouteCommand(
   text: string,
-  routes: readonly BotRouteEntry[]
+  routes: readonly BotRouteEntry[],
+  options: { stripMentions?: boolean } = {}
 ): { matched: true; route: BotRouteEntry; prompt: string } | { matched: false; prompt: string } {
-  const clean = stripLeadingMentions(text)
+  const clean = options.stripMentions === false ? text.trim() : stripLeadingMentions(text)
   const match = /^\/([^\s/:：]+)(?:$|[\s:：])[:：]?\s*([\s\S]*)$/.exec(clean)
   if (!match) {
     return { matched: false, prompt: clean }
@@ -141,18 +142,14 @@ export interface GuardContext {
   now: number
 }
 
-function messageMentionsBot(
-  msg: LarkIncomingMessage,
-  botOpenId: string | undefined,
-  receivesAllGroupMessages: boolean
-): boolean {
-  if (!msg.mentions || msg.mentions.length === 0) return false
-  if (botOpenId) {
-    return msg.mentions.some((m) => m.openId === botOpenId)
-  }
-  // Bot open_id unknown (e.g. node-sdk transport): "any mention" only implies @bot when Feishu
-  // delivers @bot group messages exclusively. With `im:message.group_msg` it would match @Alice.
-  return !receivesAllGroupMessages
+/**
+ * True only for a verified self-mention. Without a known bot open_id (bot info lookup failed)
+ * mention routing is disabled: Feishu permissions granted for other features (e.g.
+ * `im:message.group_msg`) would otherwise let `@Alice` count as `@bot`.
+ */
+function messageMentionsBot(msg: LarkIncomingMessage, botOpenId: string | undefined): boolean {
+  if (!botOpenId || !msg.mentions || msg.mentions.length === 0) return false
+  return msg.mentions.some((m) => m.openId === botOpenId)
 }
 
 function evaluatePairingVerification(
@@ -290,8 +287,10 @@ export function evaluateIncomingMessage(
     return { action: 'ignore', reason: 'group_not_allowed' }
   }
 
-  const mentioned = messageMentionsBot(msg, ctx.botOpenId, Boolean(ctx.allowGroupPrefixWithoutMention))
-  const routeMatch = extractBotRouteCommand(msg.text, routes)
+  const mentioned = messageMentionsBot(msg, ctx.botOpenId)
+  // Bare-prefix routing needs the original text itself to start with `/<BotName>`: stripping
+  // other people's leading mentions would turn `@Alice /Rotta ...` into a bot command.
+  const routeMatch = extractBotRouteCommand(msg.text, routes, { stripMentions: mentioned })
   if (!routeMatch.matched) {
     return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
   }

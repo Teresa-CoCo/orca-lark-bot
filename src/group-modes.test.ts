@@ -2,6 +2,12 @@ import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { BotDispatchOptions, BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
 import type { LarkIncomingMessage, LarkMessageItem } from './lark/types'
 import { evaluateIncomingMessage } from './guard'
+import {
+  BARE_FORWARD_TASK,
+  OWNER_REQUEST_HEADER,
+  UNTRUSTED_CONTEXT_CLOSE,
+  UNTRUSTED_CONTEXT_OPEN
+} from './lark/message-context'
 import { MockLarkTransport } from './mock-transport'
 import type { OwnerPairingState } from './types'
 import * as main from './worker'
@@ -25,6 +31,11 @@ function msg(overrides: Partial<LarkIncomingMessage> = {}): LarkIncomingMessage 
     createTimeMs: 1_795_666_800_000,
     ...overrides
   }
+}
+
+/** Expected Bot prompt: third-party context fenced as untrusted data, then the Owner's task. */
+function framed(blocks: string[], task: string): string {
+  return [UNTRUSTED_CONTEXT_OPEN, ...blocks, UNTRUSTED_CONTEXT_CLOSE, '', OWNER_REQUEST_HEADER, task].join('\n')
 }
 
 function textItem(messageId: string, body: string, extra: Partial<LarkMessageItem> = {}): LarkMessageItem {
@@ -150,7 +161,7 @@ test('groupReplyMode owner-dm: cards go to the Owner DM with AppLink; the group 
   assert.equal(dispatched.length, 1)
   assert.equal(
     dispatched[0].payload.text,
-    ['[Quoted message]', 'User 1: [合并转发聊天记录]', '  User 1: 线上 500 了', '  Owner: 我先回滚', '', '总结一下'].join('\n')
+    framed(['[Quoted message]\nUser 1: [合并转发聊天记录]\n  User 1: 线上 500 了\n  Owner: 我先回滚'], '总结一下')
   )
   assert.equal(transport.cardReplies.length, 0, 'nothing is posted into the group')
   assert.equal(transport.reactions.length, 0, 'no OnIt reaction in silent mode')
@@ -198,11 +209,14 @@ test('groupReplyMode owner-dm: cards go to the Owner DM with AppLink; the group 
   assert.equal(transport.textReplies.length, textRepliesBefore)
   assert.match(JSON.stringify(transport.sentCards.at(-1)!.card), /附带具体任务内容/)
   assert.match(JSON.stringify(transport.sentCards.at(-1)!.card), /applink\.feishu\.cn/)
-  // ...while a non-owner's explicit @bot attempt still gets the public rejection.
+  // ...and a non-owner's explicit @bot attempt is dropped silently: private mode never replies in the group.
+  const cardsBefore = transport.sentCards.length
   await transport.simulateIncoming(
     msg({ messageId: 'om_stranger_dm_mode', senderOpenId: 'ou_stranger', text: '@_user_1 /Rotta x', mentions: BOT_MENTION })
   )
-  assert.match(transport.textReplies.at(-1)?.text ?? '', /仅已配对的本机 Owner/)
+  assert.equal(transport.textReplies.length, textRepliesBefore)
+  assert.equal(transport.cardReplies.length, 0)
+  assert.equal(transport.sentCards.length, cardsBefore)
 
   // DM-originated requests are unaffected by owner-dm mode (still a reply to the DM message).
   await transport.simulateIncoming(msg({ messageId: 'om_dm', chatId: 'oc_owner_dm', chatType: 'p2p', text: '私聊' }))
@@ -253,34 +267,49 @@ test('DM merge_forward is expanded into the Bot prompt; lookup failure still dis
     })
 
   await transport.simulateIncoming(forward('om_mf_dm'))
-  assert.equal(dispatched[0].payload.text, ['[Forwarded chat history]', 'User 1: A 说', 'User 2: [文件: log.txt]'].join('\n'))
+  // A bare forward is reference data with a fixed read-only task, never the Owner's instruction.
+  assert.equal(dispatched[0].payload.text, framed(['[Forwarded chat history]\nUser 1: A 说\nUser 2: [文件: log.txt]'], BARE_FORWARD_TASK))
+  assert.equal(dispatched[0].payload.sender_name, 'Owner')
   assert.match(JSON.stringify(transport.cardReplies[0].card), /合并转发聊天记录/)
 
   // Missing scope / API failure: dispatch is not blocked.
   transport.messageLookup.set('om_mf_denied', new Error('code=230027'))
   await transport.simulateIncoming(forward('om_mf_denied'))
   assert.equal(dispatched.length, 2)
-  assert.equal(dispatched[1].payload.text, '[Forwarded chat history]\n(无法展开合并转发内容)')
+  assert.equal(dispatched[1].payload.text, framed(['[Forwarded chat history]\n(无法展开合并转发内容)'], BARE_FORWARD_TASK))
 })
 
-test('unknown bot open_id: any-mention fallback is disabled once all group messages are delivered', () => {
+test('group routing requires a verified @bot mention and a raw /<BotName> prefix (no wrong-person wake-ups)', () => {
   const base = {
     ownerState: { ownerOpenId: 'ou_owner' },
     allowedChatIds: ['oc_grp'],
     defaultRoute: { name: 'Rotta', webhookUrl: 'https://w/r', isDefault: true },
     routes: [{ name: 'Rotta', webhookUrl: 'https://w/r', isDefault: true }],
-    botOpenId: undefined,
+    botOpenId: undefined as string | undefined,
     now: 0
   }
   const atAlice = msg({ text: '@_user_1 /Rotta hi', mentions: [{ key: '@_user_1', openId: 'ou_alice', name: 'Alice' }] })
-  const stranger = { ...atAlice, senderOpenId: 'ou_stranger' }
-
-  // Legacy (only @bot messages delivered): any mention still implies @bot.
-  assert.equal(evaluateIncomingMessage(atAlice, base).action, 'dispatch')
-  // With group_msg delivery: @Alice is NOT @bot -> stranger silently ignored, Owner via prefix opt-in only.
+  const atBot = msg({ text: '@_user_1 /Rotta hi', mentions: BOT_MENTION })
   const opted = { ...base, allowGroupPrefixWithoutMention: true }
-  assert.deepEqual(evaluateIncomingMessage(stranger, opted), { action: 'ignore', reason: 'group_missing_mention_or_prefix' })
-  assert.equal(evaluateIncomingMessage(atAlice, opted).action, 'dispatch')
+  const known = { ...base, botOpenId: 'ou_bot_demo' }
+  const knownOpted = { ...known, allowGroupPrefixWithoutMention: true }
+  const ignored = { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
+
+  // Unknown bot open_id: no mention ever counts as @bot (no legacy any-mention fallback).
+  assert.deepEqual(evaluateIncomingMessage(atAlice, base), ignored)
+  assert.deepEqual(evaluateIncomingMessage(atBot, base), ignored)
+  // Known bot id: only the verified self-mention routes.
+  assert.equal(evaluateIncomingMessage(atBot, known).action, 'dispatch')
+  assert.deepEqual(evaluateIncomingMessage(atAlice, known), ignored)
+  // Prefix-only: `@Alice /Rotta hi` is addressed to Alice, so it is not a bare command, even for the Owner.
+  assert.deepEqual(evaluateIncomingMessage(atAlice, opted), ignored)
+  assert.deepEqual(evaluateIncomingMessage(atAlice, knownOpted), ignored)
+  assert.deepEqual(evaluateIncomingMessage({ ...atAlice, senderOpenId: 'ou_stranger' }, knownOpted), ignored)
+  // ...while the raw prefix still works, and mentions inside the Owner's request are fine.
+  const bare = msg({ text: '/Rotta 问下 @_user_1 的意见', mentions: [{ key: '@_user_1', openId: 'ou_alice', name: 'Alice' }] })
+  const decision = evaluateIncomingMessage(bare, opted)
+  assert.equal(decision.action, 'dispatch')
+  assert.equal(decision.action === 'dispatch' && decision.promptText, '问下 @_user_1 的意见')
 })
 
 test('concurrent wrong /pair attempts are serialized so the 5-attempt lockout cannot be bypassed', async () => {
@@ -297,4 +326,17 @@ test('concurrent wrong /pair attempts are serialized so the 5-attempt lockout ca
   assert.equal(snap.ownerPairing.pendingCode, undefined, 'code is invalidated after 5 concurrent failures')
   assert.equal(snap.ownerPairing.ownerOpenId, undefined)
   assert.ok(transport.textReplies.some((r) => /已达上限/.test(r.text)))
+})
+
+test('ignored group chatter does not rebuild / broadcast the panel snapshot per message; state changes still push', async () => {
+  const { worker, transport, dispatched } = await setup({})
+  const snapshots = () => worker.posts.filter((p) => p.event === 'bridge.snapshot').length
+  const before = snapshots()
+  for (let i = 0; i < 20; i++) {
+    await transport.simulateIncoming(msg({ messageId: `om_noise_${i}`, senderOpenId: 'ou_peer', text: `闲聊 ${i}` }))
+  }
+  assert.equal(dispatched.length, 0)
+  assert.equal(snapshots(), before, 'lastEventAt-only status churn is coalesced')
+  await transport.stop()
+  assert.equal(snapshots(), before + 1, 'connection-state changes are pushed immediately')
 })

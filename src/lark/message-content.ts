@@ -20,6 +20,20 @@ function str(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
+/**
+ * Text for an `at` node in post / card content. Received payloads often carry an empty
+ * `user_name` plus the mention sequence key (`@_user_1`) in `user_id`; the key is kept so
+ * `replaceMentionKeys` can resolve it against the message's `mentions` afterwards.
+ */
+function atNodeText(node: Record<string, unknown>): string {
+  const name = str(node.user_name) || str(node.userName)
+  if (name) return `@${name}`
+  const id = str(node.user_id) || str(node.userId)
+  if (/^@_user_\d+$/.test(id)) return id
+  if (id === 'all') return '@所有人'
+  return '@user'
+}
+
 function extractPostText(parsed: Record<string, unknown>): string {
   // Events / message GET return `{title, content}`; some payloads are locale-wrapped (`{zh_cn: {...}}`).
   let post = parsed
@@ -43,7 +57,7 @@ function extractPostText(parsed: Record<string, unknown>): string {
           lineText.push(str(node.text))
           break
         case 'at':
-          lineText.push(`@${str(node.user_name) || 'user'}`)
+          lineText.push(atNodeText(node))
           break
         case 'img':
           lineText.push('[图片]')
@@ -71,6 +85,10 @@ function extractCardText(parsed: unknown): string {
       return
     }
     if (!isRecord(node)) return
+    if (node.tag === 'at') {
+      parts.push(atNodeText(node))
+      return
+    }
     for (const [key, val] of Object.entries(node)) {
       if (parts.length >= MAX_CARD_TEXT_PARTS) return
       if (typeof val === 'string') {

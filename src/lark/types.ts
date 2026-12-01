@@ -67,6 +67,11 @@ export interface LarkTransportStatus {
   botName?: string
 }
 
+/** Reply idempotency uuid for the non-thread fallback attempt, kept within Feishu's 50-char cap. */
+export function fallbackReplyUuid(uuid: string | undefined): string | undefined {
+  return uuid ? `${uuid.slice(0, 47)}-fb` : undefined
+}
+
 export type LarkMessageHandler = (msg: LarkIncomingMessage) => void | Promise<void>
 export type LarkStatusHandler = (status: LarkTransportStatus) => void
 
@@ -90,8 +95,11 @@ export interface LarkTransport {
     replyInThread: boolean
     uuid?: string
   }): Promise<LarkReplyResult>
-  /** `GET /open-apis/im/v1/messages/:message_id`; throws on API / permission errors. */
-  getMessage(messageId: string): Promise<LarkMessageItem[]>
+  /**
+   * `GET /open-apis/im/v1/messages/:message_id`; throws on API / permission errors.
+   * `signal` cancels the lookup (or refuses to start it) once the context deadline passes.
+   */
+  getMessage(messageId: string, signal?: AbortSignal): Promise<LarkMessageItem[]>
   /** `POST /open-apis/im/v1/messages?receive_id_type=...` with an interactive card. */
   sendCard(params: {
     target: LarkReceiveTarget

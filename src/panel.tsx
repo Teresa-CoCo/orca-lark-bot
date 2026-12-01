@@ -415,6 +415,9 @@ export default function LarkBotPanel() {
           <Text size="xs" muted>
             私密回复时群内不加表情、不发卡片；私聊卡片附带「回到来源群聊」跳转按钮。
           </Text>
+          <Text size="xs" muted>
+            群聊「引用消息」上下文同样依赖 <Code>im:message.group_msg</Code>：仅开通 @ 消息权限时，引用内容降级为一行提示；私聊引用与合并转发不受影响。
+          </Text>
         </Stack>
       </Card>
 
@@ -431,7 +434,7 @@ export default function LarkBotPanel() {
           {owner.ownerOpenId ? (
             <Stack gap="xs">
               <Text size="xs" muted>
-                Owner open_id: <Code>{owner.ownerOpenId}</Code>
+                Owner open_id（已脱敏）: <Code>{owner.ownerOpenId}</Code>
               </Text>
               {owner.pairedAt ? (
                 <Text size="xs" muted>
@@ -575,7 +578,7 @@ export default function LarkBotPanel() {
                 key={req.requestId}
                 icon={req.chatType === 'p2p' ? 'bot' : 'agent'}
                 title={req.promptSummary}
-                description={req.errorMessage ?? req.answerPreview ?? req.requestId}
+                description={req.deliveryError ?? req.errorMessage ?? req.answerPreview ?? req.requestId}
               >
                 <Row gap="xs" align="center" justify="between">
                   <Row gap="xs" align="center" wrap>

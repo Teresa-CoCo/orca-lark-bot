@@ -20,6 +20,7 @@ import type {
   LarkTransport,
   LarkTransportStatus
 } from './types'
+import { fallbackReplyUuid } from './types'
 
 export interface FeishuDirectTransportOptions {
   appId: string
@@ -435,16 +436,19 @@ export class FeishuDirectTransport implements LarkTransport {
   private async apiRequest<T>(
     method: string,
     path: string,
-    payload?: Record<string, unknown>
+    payload?: Record<string, unknown>,
+    signal?: AbortSignal
   ): Promise<T> {
     const token = await this.getTenantAccessToken()
+    signal?.throwIfAborted()
     const res = await this.fetchImpl(`${this.domain}${path}`, {
       method,
       headers: {
         Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json; charset=utf-8'
       },
-      body: payload ? JSON.stringify(payload) : undefined
+      body: payload ? JSON.stringify(payload) : undefined,
+      signal
     })
     const body = (await res.json()) as { code?: number; msg?: string; data?: T } & T
     if (!res.ok || (typeof body.code === 'number' && body.code !== 0)) {
@@ -508,8 +512,9 @@ export class FeishuDirectTransport implements LarkTransport {
         reply_in_thread: inThread,
         ...(uuid ? { uuid } : {})
       })
+      if (!data.message_id) throw new Error('Feishu reply returned no message_id')
       return {
-        messageId: data.message_id ?? '',
+        messageId: data.message_id,
         threadId: data.thread_id,
         repliedInThread: inThread
       }
@@ -526,7 +531,7 @@ export class FeishuDirectTransport implements LarkTransport {
       this.log(
         `feishu reply_in_thread rejected, falling back to quoted reply: ${err instanceof Error ? err.message : String(err)}`
       )
-      return attempt(false, params.uuid ? `${params.uuid}-fb` : undefined)
+      return attempt(false, fallbackReplyUuid(params.uuid))
     }
   }
 
@@ -566,10 +571,12 @@ export class FeishuDirectTransport implements LarkTransport {
     })
   }
 
-  async getMessage(messageId: string): Promise<LarkMessageItem[]> {
+  async getMessage(messageId: string, signal?: AbortSignal): Promise<LarkMessageItem[]> {
     const data = await this.apiRequest<{ items?: unknown }>(
       'GET',
-      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`
+      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`,
+      undefined,
+      signal
     )
     return parseRawMessageItems(data.items)
   }
@@ -589,6 +596,7 @@ export class FeishuDirectTransport implements LarkTransport {
         ...(params.uuid ? { uuid: params.uuid } : {})
       }
     )
-    return { messageId: data.message_id ?? '' }
+    if (!data.message_id) throw new Error('Feishu message create returned no message_id')
+    return { messageId: data.message_id }
   }
 }

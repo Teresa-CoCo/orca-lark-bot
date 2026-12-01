@@ -11,6 +11,7 @@ import type {
   LarkTransport,
   LarkTransportStatus
 } from './types'
+import { fallbackReplyUuid } from './types'
 
 interface SdkResponse<T> {
   code?: number
@@ -19,26 +20,72 @@ interface SdkResponse<T> {
 }
 
 /** The SDK may resolve (not throw) on business errors; surface them like the direct transport. */
-function unwrapSdk<T>(res: SdkResponse<T>, label: string): T {
+function unwrapSdk<T>(res: SdkResponse<T> | undefined, label: string): T {
   if (typeof res?.code === 'number' && res.code !== 0) {
     throw new Error(`Feishu node-sdk ${label} failed (code=${res.code}): ${res.msg ?? 'unknown'}`)
   }
   return (res?.data ?? {}) as T
 }
 
+type SdkLogFn = (...args: unknown[]) => void
+interface SdkLogger {
+  error: SdkLogFn
+  warn: SdkLogFn
+  info: SdkLogFn
+  debug: SdkLogFn
+  trace: SdkLogFn
+}
+
+/**
+ * Logger handed to the SDK instead of its default console logger, which dumps Axios errors
+ * (request config incl. serialized App Secret, card bodies, recipient ids). Only plain strings
+ * and Error messages pass, with URLs, bearer tokens and the App Secret redacted; objects never do.
+ */
+export function createSafeSdkLogger(log: (msg: string) => void, appSecret: string): SdkLogger {
+  const redact = (text: string): string => {
+    let out = text
+      .replace(/https?:\/\/[^\s"'<>]+/gi, '[redacted-url]')
+      .replace(/Bearer\s+[^\s"']+/gi, 'Bearer [redacted]')
+      .replace(/\b[tu]-[A-Za-z0-9_-]{16,}/g, '[redacted-token]')
+    if (appSecret) out = out.split(appSecret).join('[redacted-secret]')
+    return out.slice(0, 300)
+  }
+  const format = (args: unknown[]): string =>
+    args
+      .map((arg) => {
+        if (typeof arg === 'string') return redact(arg)
+        if (typeof arg === 'number' || typeof arg === 'boolean') return String(arg)
+        if (arg instanceof Error) return redact(`${arg.name}: ${arg.message}`)
+        return '[object]'
+      })
+      .join(' ')
+  const emit = (level: string): SdkLogFn => (...args) => log(`node-sdk ${level}: ${format(args)}`)
+  const noop: SdkLogFn = () => undefined
+  return { error: emit('error'), warn: emit('warn'), info: noop, debug: noop, trace: noop }
+}
+
+interface SdkClientOptions {
+  appId: string
+  appSecret: string
+  domain?: string
+  logger?: SdkLogger
+}
+
 interface LarkNodeSdkModule {
   Domain?: { Feishu?: string; Lark?: string }
-  Client: new (opts: { appId: string; appSecret: string; domain?: string }) => {
+  Client: new (opts: SdkClientOptions) => {
+    /** Generic OpenAPI request (used for `GET /open-apis/bot/v3/info`). */
+    request?(req: { method: string; url: string }): Promise<unknown>
     im: {
       message: {
         reply(req: {
           path: { message_id: string }
           data: { msg_type: string; content: string; reply_in_thread?: boolean; uuid?: string }
-        }): Promise<{ data?: { message_id?: string; thread_id?: string } }>
+        }): Promise<SdkResponse<{ message_id?: string; thread_id?: string }>>
         patch(req: {
           path: { message_id: string }
           data: { content: string }
-        }): Promise<unknown>
+        }): Promise<SdkResponse<unknown> | undefined>
         get(req: { path: { message_id: string } }): Promise<SdkResponse<{ items?: unknown }>>
         create(req: {
           params: { receive_id_type: string }
@@ -56,11 +103,11 @@ interface LarkNodeSdkModule {
       }
     }
   }
-  WSClient: new (opts: { appId: string; appSecret: string; domain?: string }) => {
+  WSClient?: new (opts: SdkClientOptions) => {
     start(opts: { eventDispatcher: unknown }): Promise<void>
     close?(): Promise<void> | void
   }
-  EventDispatcher: new (opts: Record<string, unknown>) => {
+  EventDispatcher?: new (opts: Record<string, unknown>) => {
     register(handlers: Record<string, (data: unknown) => Promise<void> | void>): unknown
   }
 }
@@ -92,7 +139,8 @@ export class FeishuNodeSdkTransport implements LarkTransport {
   private readonly domain: string
   private readonly log: (msg: string) => void
   private readonly client: InstanceType<LarkNodeSdkModule['Client']>
-  private wsClient: InstanceType<LarkNodeSdkModule['WSClient']> | null = null
+  private readonly logger: SdkLogger
+  private wsClient: { start(opts: { eventDispatcher: unknown }): Promise<void>; close?(): Promise<void> | void } | null = null
   private status: LarkTransportStatus
   private onStatus?: LarkStatusHandler
 
@@ -102,10 +150,12 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     this.appSecret = options.appSecret
     this.domain = options.domain
     this.log = options.log ?? (() => undefined)
+    this.logger = createSafeSdkLogger(this.log, this.appSecret)
     this.client = new sdk.Client({
       appId: this.appId,
       appSecret: this.appSecret,
-      domain: this.domain
+      domain: this.domain,
+      logger: this.logger
     })
     this.status = {
       state: 'offline',
@@ -123,11 +173,38 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     this.onStatus?.(this.getStatus())
   }
 
+  /** `GET /open-apis/bot/v3/info` so group routing can require a verified @bot mention. */
+  private async fetchBotInfo(): Promise<void> {
+    if (typeof this.client.request !== 'function') {
+      this.log('node-sdk bot info unavailable (client.request missing): @bot routing disabled')
+      return
+    }
+    try {
+      const res = (await this.client.request({ method: 'GET', url: '/open-apis/bot/v3/info' })) as {
+        code?: number
+        msg?: string
+        bot?: { open_id?: string; app_name?: string }
+        data?: { bot?: { open_id?: string; app_name?: string } }
+      }
+      if (typeof res?.code === 'number' && res.code !== 0) {
+        throw new Error(`code=${res.code}: ${res.msg ?? 'unknown'}`)
+      }
+      const bot = res?.bot ?? res?.data?.bot
+      this.status = { ...this.status, botOpenId: bot?.open_id, botName: bot?.app_name }
+    } catch (err) {
+      this.log(`node-sdk bot info warning: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
   async start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler): Promise<void> {
     this.onStatus = onStatus
+    if (!this.sdk.WSClient || !this.sdk.EventDispatcher) {
+      throw new Error('@larksuiteoapi/node-sdk WSClient / EventDispatcher unavailable')
+    }
     this.setStatus({ state: 'connecting', since: Date.now(), error: undefined })
+    await this.fetchBotInfo()
 
-    const dispatcher = new this.sdk.EventDispatcher({}).register({
+    const dispatcher = new this.sdk.EventDispatcher({ logger: this.logger }).register({
       'im.message.receive_v1': async (data: unknown) => {
         const raw = data as {
           event_id?: string
@@ -168,14 +245,21 @@ export class FeishuNodeSdkTransport implements LarkTransport {
           createTimeMs: Number(msg.create_time ?? Date.now()) || Date.now()
         }
         this.setStatus({ lastEventAt: Date.now() })
-        await onMessage(incoming)
+        // The SDK ACKs the websocket event only after this handler returns, and Feishu redelivers
+        // after 3s: hand off to the bridge without awaiting card sends / lookups / dispatch.
+        void Promise.resolve()
+          .then(() => onMessage(incoming))
+          .catch((err) => {
+            this.log(`node-sdk message handler error: ${err instanceof Error ? err.message : String(err)}`)
+          })
       }
     })
 
     this.wsClient = new this.sdk.WSClient({
       appId: this.appId,
       appSecret: this.appSecret,
-      domain: this.domain
+      domain: this.domain,
+      logger: this.logger
     })
     await this.wsClient.start({ eventDispatcher: dispatcher })
     this.setStatus({ state: 'connected', since: Date.now(), error: undefined })
@@ -229,9 +313,11 @@ export class FeishuNodeSdkTransport implements LarkTransport {
           ...(uuid ? { uuid } : {})
         }
       })
+      const data = unwrapSdk(res, 'im.message.reply')
+      if (!data.message_id) throw new Error('Feishu node-sdk im.message.reply returned no message_id')
       return {
-        messageId: res.data?.message_id ?? '',
-        threadId: res.data?.thread_id,
+        messageId: data.message_id,
+        threadId: data.thread_id,
         repliedInThread: inThread
       }
     }
@@ -240,7 +326,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     try {
       return await attempt(true, params.uuid)
     } catch {
-      return attempt(false, params.uuid ? `${params.uuid}-fb` : undefined)
+      return attempt(false, fallbackReplyUuid(params.uuid))
     }
   }
 
@@ -260,10 +346,11 @@ export class FeishuNodeSdkTransport implements LarkTransport {
   }
 
   async patchCard(messageId: string, card: Record<string, unknown>): Promise<void> {
-    await this.client.im.message.patch({
+    const res = await this.client.im.message.patch({
       path: { message_id: messageId },
       data: { content: JSON.stringify(card) }
     })
+    unwrapSdk(res, 'im.message.patch')
   }
 
   async replyText(params: {
@@ -281,7 +368,9 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     })
   }
 
-  async getMessage(messageId: string): Promise<LarkMessageItem[]> {
+  async getMessage(messageId: string, signal?: AbortSignal): Promise<LarkMessageItem[]> {
+    // The SDK call is not cancellable; at least never start a lookup after the deadline.
+    signal?.throwIfAborted()
     const res = await this.client.im.message.get({ path: { message_id: messageId } })
     return parseRawMessageItems(unwrapSdk(res, 'im.message.get').items)
   }
@@ -300,7 +389,9 @@ export class FeishuNodeSdkTransport implements LarkTransport {
         ...(params.uuid ? { uuid: params.uuid } : {})
       }
     })
-    return { messageId: unwrapSdk(res, 'im.message.create').message_id ?? '' }
+    const messageId = unwrapSdk(res, 'im.message.create').message_id
+    if (!messageId) throw new Error('Feishu node-sdk im.message.create returned no message_id')
+    return { messageId }
   }
 }
 

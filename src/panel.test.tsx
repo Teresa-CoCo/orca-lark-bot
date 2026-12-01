@@ -215,6 +215,7 @@ test('group trigger switch and reply-mode select save immediately via bridge.upd
   view = await mount(panel, { host })
   assert.equal(view.valueOf({ label: '群聊回复方式' }), 'in-place')
   assert.ok(view.find({ text: 'im:message.group_msg' }))
+  assert.ok(view.find({ text: /群聊「引用消息」上下文同样依赖/ }), 'group quote scope dependency is documented in the panel')
 
   await view.toggle({ label: 'Owner 免 @机器人 直接 /<BotName> 触发' })
   assert.deepEqual(patches.at(-1), { allowGroupPrefixWithoutMention: true })

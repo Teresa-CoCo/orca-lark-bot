@@ -3,14 +3,18 @@ import { buildChatAppLink, buildStageCard } from './lark/cards'
 import { FeishuDirectTransport, parseFeishuReceiveEvent } from './lark/feishu-transport'
 import { describeMessageContent, parseRawMessageItems, truncateRunes } from './lark/message-content'
 import {
+  BARE_FORWARD_TASK,
   buildMessageContext,
   composePromptWithContext,
   CONTEXT_LIMITS,
   expandMergeForward,
   fetchQuotedMessage,
   FORWARDED_HEADER,
+  OWNER_REQUEST_HEADER,
   QUOTED_HEADER,
-  SenderLabeler
+  SenderLabeler,
+  UNTRUSTED_CONTEXT_CLOSE,
+  UNTRUSTED_CONTEXT_OPEN
 } from './lark/message-context'
 import { FeishuNodeSdkTransport } from './lark/node-sdk-transport'
 import type { LarkIncomingMessage, LarkMessageItem } from './lark/types'
@@ -243,9 +247,13 @@ test('buildMessageContext degrades on API errors and timeouts; composePromptWith
   assert.equal(slow.quoted, `${QUOTED_HEADER}\n(获取引用消息超时)`)
   assert.equal(slow.forwarded, undefined)
 
-  assert.equal(composePromptWithContext('总结', { quoted: 'Q' }, false), 'Q\n\n总结')
-  assert.equal(composePromptWithContext('[合并转发聊天记录]', { forwarded: 'F' }, true), 'F')
-  assert.equal(composePromptWithContext('[合并转发聊天记录]', { quoted: 'Q', forwarded: 'F' }, true), 'Q\n\nF')
+  // Third-party context is fenced as untrusted data; the Owner's request stays separate.
+  const fence = (blocks: string[], task: string) =>
+    [UNTRUSTED_CONTEXT_OPEN, ...blocks, UNTRUSTED_CONTEXT_CLOSE, '', OWNER_REQUEST_HEADER, task].join('\n')
+  assert.equal(composePromptWithContext('总结', { quoted: 'Q' }, false), fence(['Q'], '总结'))
+  // A bare merge_forward never turns the transcript into the request: fixed read-only task.
+  assert.equal(composePromptWithContext('[合并转发聊天记录]', { forwarded: 'F' }, true), fence(['F'], BARE_FORWARD_TASK))
+  assert.equal(composePromptWithContext('[合并转发聊天记录]', { quoted: 'Q', forwarded: 'F' }, true), fence(['Q', 'F'], BARE_FORWARD_TASK))
   assert.equal(composePromptWithContext('总结', {}, false), '总结')
 })
 

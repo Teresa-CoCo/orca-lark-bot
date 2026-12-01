@@ -322,7 +322,10 @@ test('dedupes duplicate message_id, blocks non-owner DM and repeated owner /pair
 
   const worker2 = await mountWorker(main, { host })
   const snapAfterRestart = await worker2.request('bridge.getSnapshot')
-  assert.equal(snapAfterRestart.ownerPairing.ownerOpenId, 'ou_owner_real')
+  // Snapshot is a public projection: the owner id is masked, the store keeps the real one.
+  assert.equal(snapAfterRestart.ownerPairing.ownerOpenId, 'ou_…real')
+  assert.equal(JSON.stringify(snapAfterRestart).includes('ou_owner_real'), false)
+  assert.equal(getActiveBridgeController()?.store.getOwnerState().ownerOpenId, 'ou_owner_real')
   assert.equal(snapAfterRestart.stats.bindingsCount, 1)
   assert.ok(snapAfterRestart.stats.dedupedMessages >= 6)
 
@@ -508,7 +511,7 @@ test('supports /<BotName> case-insensitive multi-bot routing, boundary guards, p
       text: okCode
     })
   )
-  assert.equal((await worker1.request('bridge.getSnapshot')).ownerPairing.ownerOpenId, 'ou_owner_1')
+  assert.equal((await worker1.request('bridge.getSnapshot')).ownerPairing.ownerOpenId, 'ou_…er_1')
 
   // 4. Unlisted group is silently ignored (zero replies, zero dispatch).
   const repliesBefore = transport.textReplies.length

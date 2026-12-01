@@ -27,6 +27,8 @@ import {
 
 export const SECRET_APP_SECRET = 'feishu.appSecret'
 const STATUS_BAR_ID = 'lark-bridge-status'
+/** `lastEventAt`-only status changes (every delivered group message) are coalesced into one push. */
+const EVENT_SNAPSHOT_COALESCE_MS = 2_000
 
 export interface WorkerTestOverrides {
   createTransport?: (settings: BridgeSettings, appSecret: string) => Promise<LarkTransport>
@@ -115,6 +117,7 @@ export class BridgeWorkerController {
     transportKind: 'none'
   }
   private dispatcher: BotDispatcher
+  private coalescedSnapshotTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(orca: OrcaWorkerApi, overrides: WorkerTestOverrides | null) {
     this.orca = orca
@@ -328,6 +331,10 @@ export class BridgeWorkerController {
       d.dispose()
     }
     this.disposables.length = 0
+    if (this.coalescedSnapshotTimer) {
+      clearTimeout(this.coalescedSnapshotTimer)
+      this.coalescedSnapshotTimer = null
+    }
     this.engine.dispose()
     if (this.transport) {
       await this.transport.stop().catch(() => undefined)
@@ -430,15 +437,17 @@ export class BridgeWorkerController {
           await this.engine.handleIncomingMessage(msg)
         },
         (status) => {
-          if (this.transport === transport) {
-            this.transportStatus = status
-            this.engine.emitSnapshot()
-          }
+          if (this.transport === transport) this.applyTransportStatus(status)
         }
       )
 
       this.transportStatus = transport.getStatus()
       this.engine.emitSnapshot()
+      // Terminal results that could not be posted while offline (e.g. timeouts recovered during
+      // startup, before any transport existed) are delivered now.
+      await this.engine.flushPendingDeliveries().catch((err) => {
+        this.orca.log(`pending delivery flush failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
       return { ok: true, state: this.transportStatus.state }
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err)
@@ -451,6 +460,30 @@ export class BridgeWorkerController {
       this.engine.emitSnapshot()
       return { ok: false, state: 'error', error }
     }
+  }
+
+  /** Connection-state changes push immediately; `lastEventAt`-only churn is coalesced. */
+  private applyTransportStatus(status: LarkTransportStatus): void {
+    const prev = this.transportStatus
+    this.transportStatus = status
+    const significant =
+      prev.state !== status.state ||
+      prev.error !== status.error ||
+      prev.since !== status.since ||
+      prev.transportKind !== status.transportKind ||
+      prev.botOpenId !== status.botOpenId ||
+      prev.botName !== status.botName
+    if (significant) {
+      this.engine.emitSnapshot()
+      return
+    }
+    if (this.coalescedSnapshotTimer || this.stopped) return
+    this.coalescedSnapshotTimer = setTimeout(() => {
+      this.coalescedSnapshotTimer = null
+      if (!this.stopped) this.engine.emitSnapshot()
+    }, EVENT_SNAPSHOT_COALESCE_MS)
+    const maybeUnref = this.coalescedSnapshotTimer as unknown as { unref?: () => void }
+    maybeUnref.unref?.()
   }
 
   async disconnectTransport(): Promise<void> {

@@ -6,7 +6,8 @@ import { dirname, join } from 'node:path'
 
 export interface CallbackOutcome {
   ok: boolean
-  code?: 'not_found' | 'already_settled' | 'invalid_params'
+  /** `delivery_failed`: the result was recorded but could not be posted to Feishu yet (retried on reconnect). */
+  code?: 'not_found' | 'already_settled' | 'invalid_params' | 'delivery_failed'
   message?: string
 }
 
@@ -306,6 +307,7 @@ export class LocalCallbackServer {
     if (outcome.ok) return 200
     if (outcome.code === 'not_found') return 404
     if (outcome.code === 'already_settled') return 409
+    if (outcome.code === 'delivery_failed') return 502
     return 400
   }
 

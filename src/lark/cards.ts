@@ -1,4 +1,49 @@
 import type { ProgressEntry } from '../types'
+import { truncateRunes } from './message-content'
+
+/**
+ * Upper bound for the whole serialized card (UTF-8 bytes). Feishu rejects card content above
+ * 30 KB on send / reply / patch; the margin covers request envelope differences.
+ */
+export const MAX_CARD_BYTES = 28 * 1024
+const encoder = new TextEncoder()
+
+/** UTF-8 byte length of the JSON-serialized value. */
+export function jsonByteLength(value: unknown): number {
+  return encoder.encode(JSON.stringify(value)).length
+}
+
+/** Truncates to at most `maxBytes` UTF-8 bytes (including the `…` marker) on code-point boundaries. */
+export function truncateUtf8(text: string, maxBytes: number): string {
+  if (encoder.encode(text).length <= maxBytes) return text
+  const budget = Math.max(0, maxBytes - 3) // `…` is 3 bytes
+  let used = 0
+  let out = ''
+  for (const rune of text) {
+    const size = encoder.encode(rune).length
+    if (used + size > budget) break
+    used += size
+    out += rune
+  }
+  return `${out}…`
+}
+
+/**
+ * Renders a card around one variable-size body text and shrinks only that text until the whole
+ * serialized card (header, source block, footer, AppLink included) fits `MAX_CARD_BYTES`.
+ */
+function fitCard(text: string, render: (body: string) => Record<string, unknown>): Record<string, unknown> {
+  let body = text
+  let card = render(body)
+  for (let i = 0; i < 4; i++) {
+    const over = jsonByteLength(card) - MAX_CARD_BYTES
+    if (over <= 0) break
+    // Each removed source byte removes at least one serialized byte (JSON never shrinks text).
+    body = truncateUtf8(body, Math.max(0, encoder.encode(body).length - over - 16))
+    card = render(body)
+  }
+  return card
+}
 
 export type CardStage = 'received' | 'processing' | 'completed' | 'failed' | 'timeout'
 
@@ -51,10 +96,9 @@ const STAGE_META: Record<CardStage, { title: string; template: string; badge: st
   }
 }
 
-function truncate(text: string, maxLen: number): string {
-  const clean = text.trim()
-  if (clean.length <= maxLen) return clean
-  return `${clean.slice(0, maxLen - 1)}…`
+/** Code-point safe (never splits a surrogate pair). */
+function truncate(text: string, maxRunes: number): string {
+  return truncateRunes(text.trim(), maxRunes)
 }
 
 /** Source note + AppLink jump-back button shown on cards delivered privately to the Owner DM. */
@@ -76,10 +120,10 @@ function sourceElements(source: { chatId: string; domain: string }): Record<stri
 
 /** Minimal card for a private guard notice (e.g. empty prompt) sent to the Owner DM. */
 export function buildNoticeCard(text: string, source: { chatId: string; domain: string }): Record<string, unknown> {
-  return {
+  return fitCard(truncate(text, 2000), (content) => ({
     schema: '2.0',
-    body: { elements: [{ tag: 'markdown', content: truncate(text, 2000) }, ...sourceElements(source)] }
-  }
+    body: { elements: [{ tag: 'markdown', content }, ...sourceElements(source)] }
+  }))
 }
 
 /**
@@ -87,72 +131,58 @@ export function buildNoticeCard(text: string, source: { chatId: string; domain: 
  */
 export function buildStageCard(params: BuildProgressCardParams): Record<string, unknown> {
   const meta = STAGE_META[params.stage]
-  const elements: Record<string, unknown>[] = []
+  let mainText: string
 
   if (params.stage === 'received') {
-    elements.push({
-      tag: 'markdown',
-      content: `**${params.botName}** 已接收请求，正在派发处理…\n> ${truncate(params.promptPreview, 180)}`
-    })
+    mainText = `**${params.botName}** 已接收请求，正在派发处理…\n> ${truncate(params.promptPreview, 180)}`
   } else if (params.stage === 'processing') {
     const recentSteps = (params.progressHistory ?? []).slice(-5)
     const lines =
       recentSteps.length > 0
-        ? recentSteps.map((entry) =>
-            entry.stage ? `- **${entry.stage}**：${entry.text}` : `- ${entry.text}`
-          )
+        ? recentSteps.map((entry) => {
+            const text = truncate(entry.text, 2000)
+            return entry.stage ? `- **${truncate(entry.stage, 80)}**：${text}` : `- ${text}`
+          })
         : [`- 已交由 **${params.botName}** 推进中，等待阶段汇报…`]
-    elements.push({
-      tag: 'markdown',
-      content: `**当前进展**\n${lines.join('\n')}`
-    })
+    mainText = `**当前进展**\n${lines.join('\n')}`
   } else if (params.stage === 'completed') {
-    const answer = params.finalAnswer?.trim() || '（Bot 已完成处理，但未返回正文）'
-    elements.push({
-      tag: 'markdown',
-      content: truncate(answer, 12000)
-    })
+    mainText = truncate(params.finalAnswer?.trim() || '（Bot 已完成处理，但未返回正文）', 12000)
   } else if (params.stage === 'timeout') {
-    elements.push({
-      tag: 'markdown',
-      content:
-        params.errorMessage?.trim() ||
-        `等待 **${params.botName}** 回传结果超时。可在 Orca 中检查对应自动化运行记录，或重新发送消息重试。`
-    })
+    mainText = truncate(
+      params.errorMessage?.trim() ||
+        `等待 **${params.botName}** 回传结果超时。可在 Orca 中检查对应自动化运行记录，或重新发送消息重试。`,
+      2000
+    )
   } else {
+    mainText = `**执行出错**：${truncate(params.errorMessage?.trim() || '未知错误', 2000)}`
+  }
+
+  return fitCard(mainText, (content) => {
+    const elements: Record<string, unknown>[] = [{ tag: 'markdown', content }]
+    if (params.source) {
+      elements.push(...sourceElements(params.source))
+    }
+    elements.push({ tag: 'hr' })
     elements.push({
       tag: 'markdown',
-      content: `**执行出错**：${truncate(params.errorMessage?.trim() || '未知错误', 2000)}`
+      content: `<font color="grey">Bot: ${params.botName} · Request: \`${params.requestId}\` · Status: ${meta.badge}</font>`
     })
-  }
-
-  if (params.source) {
-    elements.push(...sourceElements(params.source))
-  }
-
-  elements.push({
-    tag: 'hr'
-  })
-  elements.push({
-    tag: 'markdown',
-    content: `<font color="grey">Bot: ${params.botName} · Request: \`${params.requestId}\` · Status: ${meta.badge}</font>`
-  })
-
-  return {
-    schema: '2.0',
-    config: {
-      wide_screen_mode: true,
-      update_multi: true
-    },
-    header: {
-      template: meta.template,
-      title: {
-        tag: 'plain_text',
-        content: `${params.botName} · ${meta.title}`
+    return {
+      schema: '2.0',
+      config: {
+        wide_screen_mode: true,
+        update_multi: true
+      },
+      header: {
+        template: meta.template,
+        title: {
+          tag: 'plain_text',
+          content: `${params.botName} · ${meta.title}`
+        }
+      },
+      body: {
+        elements
       }
-    },
-    body: {
-      elements
     }
-  }
+  })
 }
