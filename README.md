@@ -8,6 +8,8 @@
 
 - **确定性双向通信**：入站经 `webhook.call`（`subject-from=body.request_id`）唤醒本机 Orca Bot（内置网络异常/超时/429/5xx 指数退避自动重试与底层原因透出），Bot 通过零依赖本地 Stdio MCP（`scripts/mcp-bridge.mjs`）凭不透明 `request_id` 回传阶段进度与最终结果，并发乱序零串台，Bot 零接触飞书密钥与会话 ID。
 - **`/<BotName>` 路径式多 Bot 路由**：白名单群通过 `@机器人 /<BotName> <需求>` 精准触发对应 Orca Bot（大小写不敏感，无硬编码指令）；私聊默认直通 `targetBot`，亦支持 `/<BotName> <需求>` 按需路由到 `botRoutes` 中的其他 Bot。
+- **跨会话上下文**：转发给机器人的**合并转发聊天记录**会递归展开为按时间排序的文字记录；**引用回复**（`parent_id`）会自动附带被引用消息（被引用的是合并转发时同样展开）。图片 / 文件 / 卡片 / 富文本均转为可读描述，发送者匿名化为 `Owner` / `Bot` / `User N`，不向 Bot 泄露 open_id。
+- **群聊进阶（均为 opt-in）**：Owner 可在白名单群内免 `@机器人` 直接发送 `/<BotName> <需求>`；群聊请求的进度与结果可改为**私密回复到 Owner 私聊**（附「回到来源群聊」AppLink 跳转按钮），群内不留痕。
 - **零运行时依赖分发**：内置基于 Node 原生 `WebSocket`/`fetch` 的飞书 `pbbp2.Frame` 长连接与 IM OpenAPI 客户端（不提交 `node_modules`，也支持动态适配 `@larksuiteoapi/node-sdk`）。
 - **安全边界**：私聊 6 位随机配对码认主（10 分钟有效、5 次错误作废；已配对 Owner 再次发 `/pair` 自动拦截提示不唤醒 Bot）、Owner 私聊直通、opt-in 白名单群触发、`App Secret` 加密存储于 Orca `secrets:own`（面板保存凭证/配置后自动重连）。
 
@@ -23,6 +25,7 @@
    - `im:message:send_as_bot` — 以机器人身份发送/回复消息及更新卡片
    - `im:message.p2p_msg:readonly` — 接收用户发给机器人的私聊消息
    - `im:message.group_at_msg:readonly` — *(可选)* 仅当开启白名单群 `@机器人 /<BotName>` 时需要（无需敏感的全群消息读取权限）
+   - `im:message.group_msg` — *(可选，敏感)* 仅当开启 `allowGroupPrefixWithoutMention`（Owner 免 @ 触发）时需要：机器人会收到所在群的全部消息，插件对白名单外群聊与非 Owner 未 @ 的消息一律静默丢弃（不回复、不写存储）
    - `im:message.reactions:write_only` — *(可选)* `OnIt` → `DONE` 表情反馈（缺失时自动降级，不影响主流程）
 3. **事件与回调**：
    - 订阅方式选择 **「使用长连接接收事件（Persistent Connection）」**（无需公网域名与回调地址）
@@ -100,6 +103,33 @@ Reviewer=https://<webhook-url-for-reviewer>
 ```
 
 > Webhook URL 仅保存在插件配置中，日志、错误提示与右侧面板均只展示脱敏路由名，绝不回显明文 URL 或密钥。
+
+### 引用消息与合并转发上下文（自动）
+
+- **合并转发**：私聊转发一段「合并转发」聊天记录给机器人，桥接会调用 `GET /open-apis/im/v1/messages/:message_id` 展开为 `[Forwarded chat history]` 文字记录作为 Bot 输入（最多 3 层嵌套、50 条消息、单条 500 字、总计 6000 字，带循环引用保护）。
+- **引用回复**：私聊或白名单群里引用某条消息再发 `/<BotName> <需求>`（例如在群里引用一段合并转发后发 `/Rotta 总结一下`），被引用内容会以 `[Quoted message]` 区块放在需求前面。
+- **降级**：查询失败、缺少权限或超过 8 秒时，仅附一行说明，照常派发，不阻塞请求。图片 / 文件只传描述（如 `[文件: spec.pdf]`），不下载二进制（避免额外的 `im:resource` 权限与临时文件清理问题）。
+- 未实现「自动拉取群内最近 N 条消息」：它需要敏感权限、会把未被明确引用的他人消息喂给 Bot，且与引用 / 合并转发能力重叠；需要上下文时请引用或合并转发对应消息。
+
+### 群聊进阶选项（可选）
+
+在右侧 `Lark Bot` 面板「群聊触发与回复」卡片中切换（即时生效），或在 Orca 设置 → Plugins → **Lark Bot Bridge** 中修改：
+
+| 设置 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `allowGroupPrefixWithoutMention` | `false` | 开启后，白名单群内**仅已配对 Owner** 可直接发送 `/<BotName> <需求>`（如 `/Rotta 看下构建`、`/ayuta 修一下 flaky test`）触发，无需 `@机器人`。需 `im:message.group_msg` 权限；其他成员未 @ 的消息静默忽略。 |
+| `groupReplyMode` | `in-place` | `owner-dm`：群聊触发的请求不在群内加表情或发卡片，进度 / 结果 / 失败 / 超时卡片全部发到 Owner 与机器人的私聊（优先 `ownerDmChatId`，缺失或失败时改用 Owner `open_id`），卡片附「回到来源群聊」按钮（`https://applink.feishu.cn/client/chat/open?openChatId=<chat_id>`，Lark 为 `applink.larksuite.com`）。私聊请求不受影响。 |
+
+### 飞书原生斜杠指令（可选）
+
+桥接只解析消息文本开头的 `/<BotName>`，**无需注册原生指令即可使用**。如希望在飞书客户端的 `/` 指令面板中展示各 Bot，可用 `lark-cli` 一次性注册（需 `application:app_slash_command:write` 权限，客户端缓存约 5 分钟后生效）：
+
+```sh
+lark-cli application +slash-command-create --command Rotta --description "Ask Rotta (Orca Bot)"
+lark-cli application +slash-command-create --command ayuta --description "Ask ayuta (Orca Bot)"
+```
+
+指令名需与 `targetBot` / `botRoutes` 中的 Bot 名一致。插件面板未内置注册按钮：这属于一次性的应用管理操作，且需额外的应用管理权限，放进常驻桥接里得不偿失。
 
 ### 请求超时（可选）
 

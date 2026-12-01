@@ -4,7 +4,15 @@ import type { BridgeSettings, BridgeSnapshot, ConnectionState } from './types'
 export type SettingsPatch = Partial<
   Pick<
     BridgeSettings,
-    'appId' | 'domain' | 'targetBot' | 'webhookUrl' | 'botRoutes' | 'allowedChatIds' | 'requestTimeoutSec'
+    | 'appId'
+    | 'domain'
+    | 'targetBot'
+    | 'webhookUrl'
+    | 'botRoutes'
+    | 'allowedChatIds'
+    | 'requestTimeoutSec'
+    | 'allowGroupPrefixWithoutMention'
+    | 'groupReplyMode'
   >
 >
 
@@ -33,7 +41,8 @@ declare module 'orca' {
     'bridge.disconnect': { output: { ok: true } }
     /**
      * Updates basic bridge settings from the sidebar panel.
-     * `requestTimeoutSec` must be an integer in 5..3600; anything else is rejected without persisting.
+     * `requestTimeoutSec` must be an integer in 5..3600, `groupReplyMode` one of `in-place` | `owner-dm`,
+     * `allowGroupPrefixWithoutMention` a boolean; anything else is rejected without persisting.
      */
     'bridge.updateSettings': {
       input: SettingsPatch

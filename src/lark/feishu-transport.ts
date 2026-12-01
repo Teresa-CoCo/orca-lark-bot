@@ -7,11 +7,14 @@ import {
   unmarshalPbbp2Frame,
   type Pbbp2Frame
 } from './pbbp2-frame'
+import { describeMessageContent, parseRawMessageItems } from './message-content'
 import type {
   LarkBotInfo,
   LarkIncomingMessage,
   LarkMention,
   LarkMessageHandler,
+  LarkMessageItem,
+  LarkReceiveTarget,
   LarkReplyResult,
   LarkStatusHandler,
   LarkTransport,
@@ -82,42 +85,6 @@ const MAX_BACKOFF_MS = 60_000
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder()
 
-export function extractPlainTextFromFeishuContent(messageType: string, rawContent: string): string {
-  try {
-    const parsed = JSON.parse(rawContent) as Record<string, unknown>
-    if (messageType === 'text' && typeof parsed.text === 'string') {
-      return parsed.text
-    }
-    if (messageType === 'post') {
-      const chunks: string[] = []
-      const title = typeof parsed.title === 'string' ? parsed.title : ''
-      if (title) chunks.push(title)
-      const content = Array.isArray(parsed.content) ? parsed.content : []
-      for (const line of content) {
-        if (!Array.isArray(line)) continue
-        const lineText: string[] = []
-        for (const node of line) {
-          if (typeof node !== 'object' || node === null) continue
-          const rec = node as Record<string, unknown>
-          if (rec.tag === 'text' && typeof rec.text === 'string') {
-            lineText.push(rec.text)
-          } else if (rec.tag === 'at') {
-            const name = typeof rec.user_name === 'string' ? rec.user_name : 'user'
-            lineText.push(`@${name}`)
-          } else if (rec.tag === 'a' && typeof rec.text === 'string') {
-            lineText.push(rec.text)
-          }
-        }
-        if (lineText.length > 0) chunks.push(lineText.join(''))
-      }
-      return chunks.join('\n').trim()
-    }
-  } catch {
-    // Fallback to raw content when payload is plain text or malformed JSON.
-  }
-  return rawContent
-}
-
 export function parseFeishuReceiveEvent(rawPayload: Uint8Array | string): LarkIncomingMessage | null {
   const jsonText = typeof rawPayload === 'string' ? rawPayload : textDecoder.decode(rawPayload)
   let envelope: FeishuEventEnvelope
@@ -155,7 +122,7 @@ export function parseFeishuReceiveEvent(rawPayload: Uint8Array | string): LarkIn
     senderType: sender?.sender_type ?? 'user',
     messageType,
     rawContent,
-    text: extractPlainTextFromFeishuContent(messageType, rawContent),
+    text: describeMessageContent(messageType, rawContent),
     mentions,
     createTimeMs: Number.isFinite(parsedTime) ? parsedTime : Date.now()
   }
@@ -597,5 +564,31 @@ export class FeishuDirectTransport implements LarkTransport {
       replyInThread: params.replyInThread,
       uuid: params.uuid
     })
+  }
+
+  async getMessage(messageId: string): Promise<LarkMessageItem[]> {
+    const data = await this.apiRequest<{ items?: unknown }>(
+      'GET',
+      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`
+    )
+    return parseRawMessageItems(data.items)
+  }
+
+  async sendCard(params: {
+    target: LarkReceiveTarget
+    card: Record<string, unknown>
+    uuid?: string
+  }): Promise<{ messageId: string }> {
+    const data = await this.apiRequest<{ message_id?: string }>(
+      'POST',
+      `/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(params.target.receiveIdType)}`,
+      {
+        receive_id: params.target.receiveId,
+        msg_type: 'interactive',
+        content: JSON.stringify(params.card),
+        ...(params.uuid ? { uuid: params.uuid } : {})
+      }
+    )
+    return { messageId: data.message_id ?? '' }
   }
 }

@@ -136,15 +136,23 @@ export interface GuardContext {
   defaultRoute: BotRouteEntry
   routes: readonly BotRouteEntry[]
   botOpenId?: string
+  /** Lets the paired Owner trigger `/<BotName>` in allowed groups without @bot (opt-in). */
+  allowGroupPrefixWithoutMention?: boolean
   now: number
 }
 
-function messageMentionsBot(msg: LarkIncomingMessage, botOpenId?: string): boolean {
+function messageMentionsBot(
+  msg: LarkIncomingMessage,
+  botOpenId: string | undefined,
+  receivesAllGroupMessages: boolean
+): boolean {
   if (!msg.mentions || msg.mentions.length === 0) return false
   if (botOpenId) {
     return msg.mentions.some((m) => m.openId === botOpenId)
   }
-  return msg.mentions.length > 0
+  // Bot open_id unknown (e.g. node-sdk transport): "any mention" only implies @bot when Feishu
+  // delivers @bot group messages exclusively. With `im:message.group_msg` it would match @Alice.
+  return !receivesAllGroupMessages
 }
 
 function evaluatePairingVerification(
@@ -214,7 +222,7 @@ function evaluatePairingVerification(
 /**
  * Evaluates access control, 6-digit DM owner pairing, already-paired `/pair` interception,
  * DM direct passthrough + `/<BotName>` multi-bot routing, and opt-in group allowlist
- * (`@bot /<BotName> ...`) rules.
+ * (`@bot /<BotName> ...`, or Owner-only `/<BotName> ...` when `allowGroupPrefixWithoutMention`) rules.
  */
 export function evaluateIncomingMessage(
   msg: LarkIncomingMessage,
@@ -277,18 +285,23 @@ export function evaluateIncomingMessage(
     }
   }
 
-  // Group chat: opt-in allowlist + @bot + `/<BotName>` route prefix + owner check.
+  // Group chat: opt-in allowlist + (@bot | Owner prefix-only opt-in) + `/<BotName>` route prefix + owner check.
   if (!ctx.allowedChatIds.includes(msg.chatId)) {
     return { action: 'ignore', reason: 'group_not_allowed' }
   }
 
-  if (!messageMentionsBot(msg, ctx.botOpenId)) {
-    return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
-  }
-
+  const mentioned = messageMentionsBot(msg, ctx.botOpenId, Boolean(ctx.allowGroupPrefixWithoutMention))
   const routeMatch = extractBotRouteCommand(msg.text, routes)
   if (!routeMatch.matched) {
     return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
+  }
+  if (!mentioned) {
+    // Without @bot only the paired Owner may trigger (when opted in); everyone else is ignored
+    // silently so the bot never replies to ordinary group chatter.
+    const isOwner = Boolean(ownerState.ownerOpenId) && msg.senderOpenId === ownerState.ownerOpenId
+    if (!ctx.allowGroupPrefixWithoutMention || !isOwner) {
+      return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
+    }
   }
 
   if (!ownerState.ownerOpenId || msg.senderOpenId !== ownerState.ownerOpenId) {
@@ -303,7 +316,7 @@ export function evaluateIncomingMessage(
     return {
       action: 'reply_only',
       reason: 'empty_prompt',
-      replyText: `请在 \`/${routeMatch.route.name}\` 后附带具体任务内容，例如：\`@机器人 /${routeMatch.route.name} 帮我看下当前分支改动\`。`
+      replyText: `请在 \`/${routeMatch.route.name}\` 后附带具体任务内容，例如：\`${mentioned ? '@机器人 ' : ''}/${routeMatch.route.name} 帮我看下当前分支改动\`。`
     }
   }
 

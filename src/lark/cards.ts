@@ -10,6 +10,17 @@ export interface BuildProgressCardParams {
   progressHistory?: readonly ProgressEntry[]
   finalAnswer?: string
   errorMessage?: string
+  /** Set for group requests answered in the Owner DM: adds a source note + jump-back button. */
+  source?: { chatId: string; domain: string }
+}
+
+/**
+ * Feishu / Lark AppLink (`/client/chat/open?openChatId=`) that opens a chat by `chat_id`
+ * in the desktop or mobile client.
+ */
+export function buildChatAppLink(domain: string, chatId: string): string {
+  const host = /larksuite\.com/i.test(domain) ? 'applink.larksuite.com' : 'applink.feishu.cn'
+  return `https://${host}/client/chat/open?openChatId=${encodeURIComponent(chatId)}`
 }
 
 const STAGE_META: Record<CardStage, { title: string; template: string; badge: string }> = {
@@ -44,6 +55,31 @@ function truncate(text: string, maxLen: number): string {
   const clean = text.trim()
   if (clean.length <= maxLen) return clean
   return `${clean.slice(0, maxLen - 1)}…`
+}
+
+/** Source note + AppLink jump-back button shown on cards delivered privately to the Owner DM. */
+function sourceElements(source: { chatId: string; domain: string }): Record<string, unknown>[] {
+  return [
+    {
+      tag: 'markdown',
+      content: '<font color="grey">来源：白名单群聊 · 私密回复（群内不展示进度与结果）</font>'
+    },
+    {
+      tag: 'button',
+      text: { tag: 'plain_text', content: '回到来源群聊' },
+      type: 'default',
+      size: 'small',
+      behaviors: [{ type: 'open_url', default_url: buildChatAppLink(source.domain, source.chatId) }]
+    }
+  ]
+}
+
+/** Minimal card for a private guard notice (e.g. empty prompt) sent to the Owner DM. */
+export function buildNoticeCard(text: string, source: { chatId: string; domain: string }): Record<string, unknown> {
+  return {
+    schema: '2.0',
+    body: { elements: [{ tag: 'markdown', content: truncate(text, 2000) }, ...sourceElements(source)] }
+  }
 }
 
 /**
@@ -88,6 +124,10 @@ export function buildStageCard(params: BuildProgressCardParams): Record<string, 
       tag: 'markdown',
       content: `**执行出错**：${truncate(params.errorMessage?.trim() || '未知错误', 2000)}`
     })
+  }
+
+  if (params.source) {
+    elements.push(...sourceElements(params.source))
   }
 
   elements.push({

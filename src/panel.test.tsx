@@ -40,6 +40,8 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
     ],
     allowedChatIds: ['oc_team_1'],
     requestTimeoutSec: 600,
+    allowGroupPrefixWithoutMention: false,
+    groupReplyMode: 'in-place',
     ownerPairing: {},
     recentRequests: [],
     stats: {
@@ -189,6 +191,60 @@ test('shows the 600s default request timeout and saves a validated timeout via b
   assert.equal(patches.length, 1)
   assert.equal((patches[0] as { requestTimeoutSec?: number }).requestTimeoutSec, 900)
   assert.equal(view.valueOf({ label: 'Request Timeout (s)' }), '900')
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('group trigger switch and reply-mode select save immediately via bridge.updateSettings', async () => {
+  let state = makeSnapshot()
+  const patches: unknown[] = []
+
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state,
+      'bridge.updateSettings': (patch) => {
+        patches.push(patch)
+        state = { ...state, ...patch } as typeof state
+        return state
+      }
+    }
+  })
+
+  view = await mount(panel, { host })
+  assert.equal(view.valueOf({ label: '群聊回复方式' }), 'in-place')
+  assert.ok(view.find({ text: 'im:message.group_msg' }))
+
+  await view.toggle({ label: 'Owner 免 @机器人 直接 /<BotName> 触发' })
+  assert.deepEqual(patches.at(-1), { allowGroupPrefixWithoutMention: true })
+  assert.ok(view.find({ text: /Owner 可省略 @机器人/ }))
+
+  await view.select({ label: '群聊回复方式' }, 'owner-dm')
+  assert.deepEqual(patches.at(-1), { groupReplyMode: 'owner-dm' })
+  assert.equal(view.valueOf({ label: '群聊回复方式' }), 'owner-dm')
+
+  await view.post(
+    'bridge.snapshot',
+    makeSnapshot({
+      recentRequests: [
+        {
+          requestId: 'req_grp',
+          messageId: 'om_grp',
+          chatId: 'oc_team_1',
+          chatType: 'group',
+          conversationKey: 'k',
+          targetBot: 'MyBot',
+          status: 'dispatched',
+          repliedToOwnerDm: true,
+          promptSummary: '群里私密任务',
+          createdAt: 1_795_666_920_000,
+          updatedAt: 1_795_666_950_000
+        }
+      ]
+    })
+  )
+  assert.ok(view.find({ text: 'Group → DM' }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

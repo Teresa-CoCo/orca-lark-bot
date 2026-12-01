@@ -34,6 +34,13 @@ export type FeishuChatType = 'p2p' | 'group'
 
 export type TransportMode = 'auto' | 'direct' | 'node-sdk'
 
+/** Where group-originated request cards go: the group thread (default) or the Owner's private DM. */
+export type GroupReplyMode = 'in-place' | 'owner-dm'
+
+export function isGroupReplyMode(value: unknown): value is GroupReplyMode {
+  return value === 'in-place' || value === 'owner-dm'
+}
+
 export type ConnectionState =
   | 'unconfigured'
   | 'offline'
@@ -52,6 +59,9 @@ export interface BridgeSettings {
   callbackPort: number
   requestTimeoutSec: number
   autoConnect: boolean
+  /** Owner may trigger `/<BotName>` in allowed groups without @bot (needs scope `im:message.group_msg`). */
+  allowGroupPrefixWithoutMention: boolean
+  groupReplyMode: GroupReplyMode
 }
 
 export interface BotRouteEntry {
@@ -93,6 +103,8 @@ export interface BridgeRequestRecord {
   replyMessageId?: string
   repliedInThread?: boolean
   reactionId?: string
+  /** Present when a group request is answered privately in the Owner DM (`groupReplyMode: owner-dm`). */
+  ownerDm?: { chatId?: string; openId: string }
   progressHistory: ProgressEntry[]
   finalAnswer?: string
   errorMessage?: string
@@ -155,6 +167,7 @@ export interface RequestSummary {
   senderName?: string
   status: BridgeRequestStatus
   outcome?: BridgeRequestOutcome
+  repliedToOwnerDm?: boolean
   promptSummary: string
   answerPreview?: string
   errorMessage?: string
@@ -182,6 +195,8 @@ export interface BridgeSnapshot {
   routes: BotRouteSummary[]
   allowedChatIds: string[]
   requestTimeoutSec: number
+  allowGroupPrefixWithoutMention: boolean
+  groupReplyMode: GroupReplyMode
   ownerPairing: OwnerPairingState
   recentRequests: RequestSummary[]
   stats: BridgeStats

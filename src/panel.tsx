@@ -17,13 +17,16 @@ import {
   read,
   RelativeTime,
   Row,
+  Select,
   set,
   Spinner,
   Stack,
+  Switch,
   Text,
   type PanelContext
 } from 'orca'
 import {
+  isGroupReplyMode,
   validateRequestTimeoutSec,
   type BridgeSnapshot,
   type ConnectionState,
@@ -140,6 +143,15 @@ async function handleSaveQuickConfig(): Promise<void> {
       tone: 'success',
       text: '基础配置已保存到插件设置，凭证就绪后将自动连接。'
     })
+  })
+}
+
+/** Group trigger / reply-mode toggles apply immediately (no separate save button). */
+async function handleGroupSetting(patch: SettingsPatch, okText: string): Promise<void> {
+  await runAction('groupSetting', async () => {
+    const snap = await plugin.request('bridge.updateSettings', patch)
+    set(snapshotAtom, snap)
+    set(noticeAtom, { tone: 'success', text: okText })
   })
 }
 
@@ -321,7 +333,8 @@ export default function LarkBotPanel() {
             </Row>
           </Row>
           <Text size="xs" muted>
-            白名单群请使用 <Code>{`@机器人 /${snap.targetBot} <需求>`}</Code>；私聊默认直通，也可通过{' '}
+            白名单群请使用 <Code>{`@机器人 /${snap.targetBot} <需求>`}</Code>
+            {snap.allowGroupPrefixWithoutMention ? '（Owner 可省略 @机器人）' : ''}；私聊默认直通，也可通过{' '}
             <Code>{'/<BotName> <需求>'}</Code> 路由到已配置的额外 Bot。
           </Text>
           <Row justify="between" align="center">
@@ -364,6 +377,44 @@ export default function LarkBotPanel() {
               Disconnect
             </Button>
           </Row>
+        </Stack>
+      </Card>
+
+      <Card title="群聊触发与回复" description="仅对白名单群生效；私聊行为不受影响">
+        <Stack gap="sm">
+          <Switch
+            label="Owner 免 @机器人 直接 /<BotName> 触发"
+            checked={snap.allowGroupPrefixWithoutMention}
+            disabled={busy !== null}
+            onChange={(checked) =>
+              void handleGroupSetting(
+                { allowGroupPrefixWithoutMention: checked },
+                checked ? '已开启：白名单群内 Owner 可直接发送 /<BotName> 触发。' : '已关闭：白名单群需 @机器人 触发。'
+              )
+            }
+          />
+          <Text size="xs" muted>
+            需飞书敏感权限 <Code>im:message.group_msg</Code>（接收群内全部消息）；非 Owner 未 @ 的消息一律静默忽略。
+          </Text>
+          <Select
+            label="群聊回复方式"
+            value={snap.groupReplyMode}
+            disabled={busy !== null}
+            options={[
+              { value: 'in-place', label: '群内回复（默认）' },
+              { value: 'owner-dm', label: '私密回复到 Owner 私聊' }
+            ]}
+            onChange={(value) => {
+              if (!isGroupReplyMode(value) || value === snap.groupReplyMode) return
+              void handleGroupSetting(
+                { groupReplyMode: value },
+                value === 'owner-dm' ? '群聊请求的进度与结果将私信给 Owner。' : '群聊请求将在群内回复。'
+              )
+            }}
+          />
+          <Text size="xs" muted>
+            私密回复时群内不加表情、不发卡片；私聊卡片附带「回到来源群聊」跳转按钮。
+          </Text>
         </Stack>
       </Card>
 
@@ -530,7 +581,9 @@ export default function LarkBotPanel() {
                   <Row gap="xs" align="center" wrap>
                     <Badge tone={requestTone(req)}>{requestLabel(req)}</Badge>
                     <Badge tone="accent">{req.targetBot}</Badge>
-                    <Badge tone="neutral">{req.chatType === 'p2p' ? 'DM' : 'Group'}</Badge>
+                    <Badge tone="neutral">
+                      {req.chatType === 'p2p' ? 'DM' : req.repliedToOwnerDm ? 'Group → DM' : 'Group'}
+                    </Badge>
                   </Row>
                   <RelativeTime at={req.createdAt} muted />
                 </Row>

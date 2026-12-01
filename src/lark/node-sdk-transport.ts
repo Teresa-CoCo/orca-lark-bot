@@ -1,17 +1,30 @@
 import type { TransportMode } from '../types'
-import {
-  extractPlainTextFromFeishuContent,
-  FeishuDirectTransport,
-  type FeishuDirectTransportOptions
-} from './feishu-transport'
+import { FeishuDirectTransport, type FeishuDirectTransportOptions } from './feishu-transport'
+import { describeMessageContent, parseRawMessageItems } from './message-content'
 import type {
   LarkIncomingMessage,
   LarkMessageHandler,
+  LarkMessageItem,
+  LarkReceiveTarget,
   LarkReplyResult,
   LarkStatusHandler,
   LarkTransport,
   LarkTransportStatus
 } from './types'
+
+interface SdkResponse<T> {
+  code?: number
+  msg?: string
+  data?: T
+}
+
+/** The SDK may resolve (not throw) on business errors; surface them like the direct transport. */
+function unwrapSdk<T>(res: SdkResponse<T>, label: string): T {
+  if (typeof res?.code === 'number' && res.code !== 0) {
+    throw new Error(`Feishu node-sdk ${label} failed (code=${res.code}): ${res.msg ?? 'unknown'}`)
+  }
+  return (res?.data ?? {}) as T
+}
 
 interface LarkNodeSdkModule {
   Domain?: { Feishu?: string; Lark?: string }
@@ -26,6 +39,11 @@ interface LarkNodeSdkModule {
           path: { message_id: string }
           data: { content: string }
         }): Promise<unknown>
+        get(req: { path: { message_id: string } }): Promise<SdkResponse<{ items?: unknown }>>
+        create(req: {
+          params: { receive_id_type: string }
+          data: { receive_id: string; msg_type: string; content: string; uuid?: string }
+        }): Promise<SdkResponse<{ message_id?: string }>>
       }
       messageReaction: {
         create(req: {
@@ -141,7 +159,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
           senderType: raw.sender?.sender_type ?? 'user',
           messageType: msg.message_type ?? 'text',
           rawContent: msg.content ?? '',
-          text: extractPlainTextFromFeishuContent(msg.message_type ?? 'text', msg.content ?? ''),
+          text: describeMessageContent(msg.message_type ?? 'text', msg.content ?? ''),
           mentions: (msg.mentions ?? []).map((m) => ({
             key: m.key ?? '',
             openId: m.id?.open_id,
@@ -261,6 +279,28 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       replyInThread: params.replyInThread,
       uuid: params.uuid
     })
+  }
+
+  async getMessage(messageId: string): Promise<LarkMessageItem[]> {
+    const res = await this.client.im.message.get({ path: { message_id: messageId } })
+    return parseRawMessageItems(unwrapSdk(res, 'im.message.get').items)
+  }
+
+  async sendCard(params: {
+    target: LarkReceiveTarget
+    card: Record<string, unknown>
+    uuid?: string
+  }): Promise<{ messageId: string }> {
+    const res = await this.client.im.message.create({
+      params: { receive_id_type: params.target.receiveIdType },
+      data: {
+        receive_id: params.target.receiveId,
+        msg_type: 'interactive',
+        content: JSON.stringify(params.card),
+        ...(params.uuid ? { uuid: params.uuid } : {})
+      }
+    })
+    return { messageId: unwrapSdk(res, 'im.message.create').message_id ?? '' }
   }
 }
 

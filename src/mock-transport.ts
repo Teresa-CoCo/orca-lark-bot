@@ -1,6 +1,8 @@
 import type {
   LarkIncomingMessage,
   LarkMessageHandler,
+  LarkMessageItem,
+  LarkReceiveTarget,
   LarkReplyResult,
   LarkStatusHandler,
   LarkTransport,
@@ -29,6 +31,13 @@ export interface RecordedTextReply {
   uuid?: string
 }
 
+export interface RecordedSentCard {
+  messageId: string
+  target: LarkReceiveTarget
+  card: Record<string, unknown>
+  uuid?: string
+}
+
 export interface RecordedReaction {
   action: 'add' | 'delete'
   messageId: string
@@ -47,6 +56,12 @@ export class MockLarkTransport implements LarkTransport {
   readonly reactions: RecordedReaction[] = []
   readonly failThreadReplyForMessageIds = new Set<string>()
   readonly failPatchForMessageIds = new Set<string>()
+  readonly sentCards: RecordedSentCard[] = []
+  readonly getMessageCalls: string[] = []
+  /** Scripted `getMessage` results keyed by message_id; an `Error` value is thrown. Missing ids throw. */
+  readonly messageLookup = new Map<string, LarkMessageItem[] | Error>()
+  /** Receive ids (chat_id / open_id) whose `sendCard` should fail. */
+  readonly failSendCardForReceiveIds = new Set<string>()
 
   private onMessage?: LarkMessageHandler
   private onStatus?: LarkStatusHandler
@@ -151,5 +166,26 @@ export class MockLarkTransport implements LarkTransport {
       uuid: params.uuid
     })
     return { messageId: replyMessageId, repliedInThread: params.replyInThread }
+  }
+
+  async getMessage(messageId: string): Promise<LarkMessageItem[]> {
+    this.getMessageCalls.push(messageId)
+    const scripted = this.messageLookup.get(messageId)
+    if (scripted instanceof Error) throw scripted
+    if (!scripted) throw new Error(`Simulated getMessage 404 for ${messageId}`)
+    return structuredClone(scripted)
+  }
+
+  async sendCard(params: {
+    target: LarkReceiveTarget
+    card: Record<string, unknown>
+    uuid?: string
+  }): Promise<{ messageId: string }> {
+    if (this.failSendCardForReceiveIds.has(params.target.receiveId)) {
+      throw new Error(`Simulated sendCard failure for ${params.target.receiveIdType}`)
+    }
+    const messageId = `om_dm_${++this.seq}`
+    this.sentCards.push({ messageId, target: { ...params.target }, card: structuredClone(params.card), uuid: params.uuid })
+    return { messageId }
   }
 }

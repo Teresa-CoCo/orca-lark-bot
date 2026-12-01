@@ -30,6 +30,28 @@ export interface LarkReplyResult {
   repliedInThread: boolean
 }
 
+/**
+ * One item returned by `GET /open-apis/im/v1/messages/:message_id`. For a `merge_forward`
+ * message Feishu returns the message itself followed by its children (`upper_message_id`).
+ */
+export interface LarkMessageItem {
+  messageId: string
+  msgType: string
+  content: string
+  createTimeMs: number
+  senderId?: string
+  senderType?: string
+  upperMessageId?: string
+  deleted?: boolean
+  mentions?: LarkMention[]
+}
+
+/** Destination for a fresh (non-reply) message: a chat_id or a user's open_id. */
+export interface LarkReceiveTarget {
+  receiveIdType: 'chat_id' | 'open_id'
+  receiveId: string
+}
+
 export interface LarkBotInfo {
   openId?: string
   appName?: string
@@ -68,4 +90,12 @@ export interface LarkTransport {
     replyInThread: boolean
     uuid?: string
   }): Promise<LarkReplyResult>
+  /** `GET /open-apis/im/v1/messages/:message_id`; throws on API / permission errors. */
+  getMessage(messageId: string): Promise<LarkMessageItem[]>
+  /** `POST /open-apis/im/v1/messages?receive_id_type=...` with an interactive card. */
+  sendCard(params: {
+    target: LarkReceiveTarget
+    card: Record<string, unknown>
+    uuid?: string
+  }): Promise<{ messageId: string }>
 }

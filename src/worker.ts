@@ -15,6 +15,7 @@ import { findBotRouteByName, resolveBotRoutes } from './routes'
 import { BridgeStore } from './store'
 import {
   DEFAULT_REQUEST_TIMEOUT_SEC,
+  isGroupReplyMode,
   MAX_REQUEST_TIMEOUT_SEC,
   MIN_REQUEST_TIMEOUT_SEC,
   validateRequestTimeoutSec,
@@ -83,7 +84,9 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
         Math.round(readNumber(raw, 'requestTimeoutSec', DEFAULT_REQUEST_TIMEOUT_SEC))
       )
     ),
-    autoConnect: readBoolean(raw, 'autoConnect', true)
+    autoConnect: readBoolean(raw, 'autoConnect', true),
+    allowGroupPrefixWithoutMention: readBoolean(raw, 'allowGroupPrefixWithoutMention', false),
+    groupReplyMode: isGroupReplyMode(raw.groupReplyMode) ? raw.groupReplyMode : 'in-place'
   }
 }
 
@@ -535,6 +538,15 @@ export class BridgeWorkerController {
           if (!checked.ok) throw new Error(checked.error)
           requestTimeoutSec = checked.value
         }
+        if (patch.groupReplyMode !== undefined && !isGroupReplyMode(patch.groupReplyMode)) {
+          throw new Error('groupReplyMode must be "in-place" or "owner-dm"')
+        }
+        if (
+          patch.allowGroupPrefixWithoutMention !== undefined &&
+          typeof patch.allowGroupPrefixWithoutMention !== 'boolean'
+        ) {
+          throw new Error('allowGroupPrefixWithoutMention must be a boolean')
+        }
         this.updatingSettingsFromPanel = true
         try {
           for (const key of keys) {
@@ -545,6 +557,12 @@ export class BridgeWorkerController {
           }
           if (requestTimeoutSec !== undefined) {
             await this.orca.settings.set('requestTimeoutSec', requestTimeoutSec)
+          }
+          if (patch.groupReplyMode !== undefined) {
+            await this.orca.settings.set('groupReplyMode', patch.groupReplyMode)
+          }
+          if (patch.allowGroupPrefixWithoutMention !== undefined) {
+            await this.orca.settings.set('allowGroupPrefixWithoutMention', patch.allowGroupPrefixWithoutMention)
           }
         } finally {
           this.updatingSettingsFromPanel = false

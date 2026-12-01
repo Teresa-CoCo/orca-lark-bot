@@ -108,6 +108,28 @@
         "placeholder": "oc_xxxx, oc_yyyy"
       },
       {
+        "key": "allowGroupPrefixWithoutMention",
+        "title": "Owner /<BotName> Without @bot in Groups",
+        "description": "Opt-in: in allowed groups the paired Owner can send /<BotName> <prompt> without @bot. Requires the sensitive Feishu scope im:message.group_msg (receive all group messages); messages from anyone else without @bot are silently ignored.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "groupReplyMode",
+        "title": "Group Reply Mode",
+        "description": "Where group-triggered progress and result cards go: reply in the group (default) or privately to the Owner's DM with a jump-back link to the source group.",
+        "type": "string",
+        "default": "in-place",
+        "enum": [
+          "in-place",
+          "owner-dm"
+        ],
+        "enumLabels": [
+          "Reply in the group (default)",
+          "Private reply in Owner DM"
+        ]
+      },
+      {
         "key": "transportMode",
         "title": "Feishu Transport Mode",
         "description": "Use @larksuiteoapi/node-sdk when installed or the built-in zero-dependency WebSocket client.",

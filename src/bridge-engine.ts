@@ -7,7 +7,8 @@ import {
   generatePairingCode,
   parseAllowedChatIds
 } from './guard'
-import { buildStageCard } from './lark/cards'
+import { buildNoticeCard, buildStageCard, type BuildProgressCardParams } from './lark/cards'
+import { buildMessageContext, composePromptWithContext } from './lark/message-context'
 import type { LarkIncomingMessage, LarkTransport } from './lark/types'
 import { maskWebhookUrl, resolveBotRoutes, summarizeBotRoutes } from './routes'
 import type { BridgeStore } from './store'
@@ -16,6 +17,7 @@ import type {
   BridgeSettings,
   BridgeSnapshot,
   ConnectionSnapshot,
+  OwnerPairingState,
   RequestSummary
 } from './types'
 
@@ -59,6 +61,7 @@ export class BridgeEngine {
   private readonly log: (msg: string) => void
 
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
+  private guardChain: Promise<unknown> = Promise.resolve()
 
   constructor(options: BridgeEngineOptions) {
     this.store = options.store
@@ -135,6 +138,7 @@ export class BridgeEngine {
       senderName: r.senderName,
       status: r.status,
       outcome: r.outcome,
+      repliedToOwnerDm: r.ownerDm ? true : undefined,
       promptSummary: summarize(r.promptText || r.rawText, 80),
       answerPreview: r.finalAnswer ? summarize(r.finalAnswer, 120) : undefined,
       errorMessage: r.errorMessage,
@@ -164,6 +168,8 @@ export class BridgeEngine {
       routes: summarizeBotRoutes(routes),
       allowedChatIds: parseAllowedChatIds(settings.allowedChatIds),
       requestTimeoutSec: settings.requestTimeoutSec,
+      allowGroupPrefixWithoutMention: settings.allowGroupPrefixWithoutMention,
+      groupReplyMode: settings.groupReplyMode,
       ownerPairing: this.store.getOwnerState(),
       recentRequests,
       stats: {
@@ -213,13 +219,6 @@ export class BridgeEngine {
     await this.store.load()
     const currentNow = this.now()
 
-    // 1. Persistent message_id deduplication.
-    const claimed = await this.store.claimMessageId(msg.messageId, currentNow)
-    if (!claimed) {
-      this.log(`deduped duplicate Feishu message_id=${msg.messageId}`)
-      return { handled: false, reason: 'duplicate_message' }
-    }
-
     const settings = this.getSettings()
     const { defaultRoute, routes } = resolveBotRoutes({
       targetBot: settings.targetBot,
@@ -228,21 +227,40 @@ export class BridgeEngine {
     })
     const transport = this.getTransport()
     const conn = this.getConnectionSnapshot()
-    const decision = evaluateIncomingMessage(msg, {
-      ownerState: this.store.getOwnerState(),
-      allowedChatIds: parseAllowedChatIds(settings.allowedChatIds),
-      defaultRoute,
-      routes,
-      botOpenId: conn.botOpenId,
-      now: currentNow
+
+    // 1-2. Guard evaluation, persistent message_id dedupe and owner-state writes run as ONE
+    //      serialized step, so concurrent `/pair` attempts never share a stale attempt counter.
+    const gate = await this.serializeGuard(async () => {
+      const ownerState = this.store.getOwnerState()
+      const decision = evaluateIncomingMessage(msg, {
+        ownerState,
+        allowedChatIds: parseAllowedChatIds(settings.allowedChatIds),
+        defaultRoute,
+        routes,
+        botOpenId: conn.botOpenId,
+        allowGroupPrefixWithoutMention: settings.allowGroupPrefixWithoutMention,
+        now: currentNow
+      })
+      // Ignored messages (e.g. ordinary group chatter delivered via `im:message.group_msg`)
+      // are dropped before touching storage.
+      if (decision.action === 'ignore') return { decision, ownerState, claimed: false }
+      const claimed = await this.store.claimMessageId(msg.messageId, currentNow)
+      if (claimed && (decision.action === 'pair_success' || decision.action === 'reply_only') && decision.nextOwnerState) {
+        await this.store.saveOwnerState(decision.nextOwnerState)
+      }
+      return { decision, ownerState, claimed }
     })
+    const { decision, ownerState } = gate
 
     if (decision.action === 'ignore') {
       return { handled: false, reason: decision.reason }
     }
+    if (!gate.claimed) {
+      this.log(`deduped duplicate Feishu message_id=${msg.messageId}`)
+      return { handled: false, reason: 'duplicate_message' }
+    }
 
     if (decision.action === 'pair_success') {
-      await this.store.saveOwnerState(decision.nextOwnerState)
       if (transport) {
         await transport.replyText({
           messageId: msg.messageId,
@@ -257,22 +275,27 @@ export class BridgeEngine {
     }
 
     if (decision.action === 'reply_only') {
-      if (decision.nextOwnerState) {
-        await this.store.saveOwnerState(decision.nextOwnerState)
-      }
-      if (transport) {
+      const replyUuid = `guard-${msg.messageId}`.slice(0, 50)
+      const privateTarget = this.ownerDmTargetFor(msg, settings, ownerState)
+      if (transport && privateTarget) {
+        // Owner hints (e.g. empty prompt) stay private in owner-dm mode as well.
+        const card = buildNoticeCard(decision.replyText, { chatId: msg.chatId, domain: settings.domain })
+        await this.sendOwnerDmCard(transport, privateTarget, card, replyUuid).catch((err) => {
+          this.log(`owner DM notice failed: ${err instanceof Error ? err.message : String(err)}`)
+        })
+      } else if (transport) {
         await transport.replyText({
           messageId: msg.messageId,
           text: decision.replyText,
           replyInThread: false,
-          uuid: `guard-${msg.messageId}`.slice(0, 50)
+          uuid: replyUuid
         })
       }
       this.emitSnapshot()
       return { handled: true, reason: decision.reason }
     }
 
-    // 2. Authorized request -> create opaque request_id and persist binding + initial record.
+    // 3. Authorized request -> create opaque request_id and persist binding + initial record.
     const requestId = `req_${randomUUID()}`
     const targetBot = decision.targetBot
     const timeoutMs = Math.max(5, settings.requestTimeoutSec) * 1000
@@ -301,6 +324,9 @@ export class BridgeEngine {
       updatedAt: currentNow
     })
 
+    // Group requests in `owner-dm` mode are answered privately in the Owner DM.
+    const ownerDm = this.ownerDmTargetFor(msg, settings, ownerState)
+
     const record: BridgeRequestRecord = {
       requestId,
       messageId: msg.messageId,
@@ -316,6 +342,7 @@ export class BridgeEngine {
       promptText: decision.promptText,
       targetBot,
       status: 'received',
+      ownerDm,
       progressHistory: [],
       createdAt: currentNow,
       updatedAt: currentNow,
@@ -324,36 +351,52 @@ export class BridgeEngine {
     await this.store.saveRequest(record)
     this.emitSnapshot()
 
-    // 3. Feishu acknowledgement: OnIt reaction + stage progress card (`reply_in_thread` w/ fallback).
+    // 4. Feishu acknowledgement. In-place: OnIt reaction + progress card replied to the message
+    //    (`reply_in_thread` w/ fallback). Owner-DM: progress card in the Owner's private chat only,
+    //    with no reaction, so the group sees nothing.
+    let promptForBot = decision.promptText
     if (transport) {
-      const reactionId = await transport.addReaction(msg.messageId, 'OnIt')
-      const card = buildStageCard({
-        stage: 'received',
-        botName: targetBot,
-        requestId,
-        promptPreview: decision.promptText
-      })
+      const card = this.buildCard(record, { stage: 'received' })
       try {
-        const reply = await transport.replyCard({
-          messageId: msg.messageId,
-          card,
-          replyInThread: decision.replyInThreadPreferred,
-          uuid: requestId
-        })
-        await this.store.updateRequest(requestId, (cur) => ({
-          ...cur,
-          reactionId: reactionId ?? cur.reactionId,
-          progressMessageId: reply.messageId || cur.progressMessageId,
-          threadId: reply.threadId ?? cur.threadId,
-          repliedInThread: reply.repliedInThread,
-          updatedAt: this.now()
-        }))
+        if (ownerDm) {
+          const sent = await this.sendOwnerDmCard(transport, ownerDm, card, requestId)
+          await this.store.updateRequest(requestId, (cur) => ({
+            ...cur,
+            progressMessageId: sent.messageId || cur.progressMessageId,
+            updatedAt: this.now()
+          }))
+        } else {
+          const reactionId = await transport.addReaction(msg.messageId, 'OnIt')
+          const reply = await transport.replyCard({
+            messageId: msg.messageId,
+            card,
+            replyInThread: decision.replyInThreadPreferred,
+            uuid: requestId
+          })
+          await this.store.updateRequest(requestId, (cur) => ({
+            ...cur,
+            reactionId: reactionId ?? cur.reactionId,
+            progressMessageId: reply.messageId || cur.progressMessageId,
+            threadId: reply.threadId ?? cur.threadId,
+            repliedInThread: reply.repliedInThread,
+            updatedAt: this.now()
+          }))
+        }
       } catch (err) {
         this.log(`failed sending initial Feishu card for ${requestId}: ${err instanceof Error ? err.message : String(err)}`)
       }
+
+      // Best-effort quoted-parent / merge_forward context (bounded; never blocks dispatch).
+      const context = await buildMessageContext({
+        transport,
+        msg,
+        ownerOpenId: ownerState.ownerOpenId,
+        log: this.log
+      })
+      promptForBot = composePromptWithContext(decision.promptText, context, msg.messageType === 'merge_forward')
     }
 
-    // 4. Dispatch to Orca Bot webhook with opaque request_id and resolved route URL.
+    // 5. Dispatch to Orca Bot webhook with opaque request_id and resolved route URL.
     const dispatchRes = await this.getDispatcher().dispatch(
       {
         request_id: requestId,
@@ -363,7 +406,7 @@ export class BridgeEngine {
         thread_id: msg.threadId,
         sender_name: msg.senderName || msg.senderOpenId,
         target_bot: targetBot,
-        text: decision.promptText,
+        text: promptForBot,
         received_at: new Date(currentNow).toISOString()
       },
       { webhookUrl: decision.webhookUrl }
@@ -385,11 +428,8 @@ export class BridgeEngine {
     }))
 
     if (updated?.progressMessageId && transport) {
-      const workingCard = buildStageCard({
+      const workingCard = this.buildCard(updated, {
         stage: 'processing',
-        botName: targetBot,
-        requestId,
-        promptPreview: decision.promptText,
         progressHistory: [{ at: dispatchedAt, stage: '已派发', text: `已唤醒 ${targetBot}，等待执行进展…` }]
       })
       await transport.patchCard(updated.progressMessageId, workingCard).catch((err) => {
@@ -431,13 +471,7 @@ export class BridgeEngine {
 
     const transport = this.getTransport()
     if (updated?.progressMessageId && transport) {
-      const card = buildStageCard({
-        stage: 'processing',
-        botName: updated.targetBot,
-        requestId: updated.requestId,
-        promptPreview: updated.promptText,
-        progressHistory: updated.progressHistory
-      })
+      const card = this.buildCard(updated, { stage: 'processing', progressHistory: updated.progressHistory })
       await transport.patchCard(updated.progressMessageId, card).catch((err) => {
         this.log(`patch progress card failed for ${updated.requestId}: ${err instanceof Error ? err.message : String(err)}`)
       })
@@ -512,6 +546,60 @@ export class BridgeEngine {
     return timedOutIds
   }
 
+  /** Runs `fn` after every previously queued guard step (atomic read-modify-write of owner state). */
+  private serializeGuard<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.guardChain.then(fn, fn)
+    this.guardChain = run.catch(() => undefined)
+    return run
+  }
+
+  /** Owner-DM destination for a group message sent by the Owner while `groupReplyMode` is `owner-dm`. */
+  private ownerDmTargetFor(
+    msg: LarkIncomingMessage,
+    settings: BridgeSettings,
+    ownerState: OwnerPairingState
+  ): BridgeRequestRecord['ownerDm'] {
+    if (msg.chatType !== 'group' || settings.groupReplyMode !== 'owner-dm') return undefined
+    if (!ownerState.ownerOpenId || msg.senderOpenId !== ownerState.ownerOpenId) return undefined
+    return { chatId: ownerState.ownerDmChatId, openId: ownerState.ownerOpenId }
+  }
+
+  /** Builds a stage card for `record`, adding the source jump-back block for owner-DM replies. */
+  private buildCard(
+    record: BridgeRequestRecord,
+    params: Omit<BuildProgressCardParams, 'botName' | 'requestId' | 'promptPreview' | 'source'>
+  ): Record<string, unknown> {
+    return buildStageCard({
+      ...params,
+      botName: record.targetBot,
+      requestId: record.requestId,
+      promptPreview: record.promptText,
+      source: record.ownerDm ? { chatId: record.chatId, domain: this.getSettings().domain } : undefined
+    })
+  }
+
+  /**
+   * Sends a card to the Owner's private chat: `chat_id` (ownerDmChatId) first, then `open_id`
+   * (ownerOpenId) when the DM chat id is missing (older owner state) or rejected.
+   */
+  private async sendOwnerDmCard(
+    transport: LarkTransport,
+    ownerDm: NonNullable<BridgeRequestRecord['ownerDm']>,
+    card: Record<string, unknown>,
+    uuid: string
+  ): Promise<{ messageId: string }> {
+    if (ownerDm.chatId) {
+      try {
+        return await transport.sendCard({ target: { receiveIdType: 'chat_id', receiveId: ownerDm.chatId }, card, uuid })
+      } catch (err) {
+        this.log(`owner DM send via chat_id failed, retrying via open_id: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+    // Same uuid on purpose: Feishu sends at most one message per uuid, so a chat_id attempt that
+    // timed out client-side but was delivered can never produce a duplicate DM card.
+    return transport.sendCard({ target: { receiveIdType: 'open_id', receiveId: ownerDm.openId }, card, uuid })
+  }
+
   private async transitionTerminal(
     requestId: string,
     outcome: 'completed' | 'failed' | 'timeout',
@@ -537,11 +625,8 @@ export class BridgeEngine {
     let repliedInThread = staged.repliedInThread
 
     if (transport) {
-      const card = buildStageCard({
+      const card = this.buildCard(staged, {
         stage: outcome,
-        botName: staged.targetBot,
-        requestId: staged.requestId,
-        promptPreview: staged.promptText,
         progressHistory: staged.progressHistory,
         finalAnswer: staged.finalAnswer,
         errorMessage: staged.errorMessage
@@ -561,22 +646,31 @@ export class BridgeEngine {
         }
       }
 
-      if (!patched) {
+      const terminalUuid = `${requestId}-${outcome}`.slice(0, 50)
+      if (!patched && staged.ownerDm) {
+        // Never fall back to the group in owner-dm mode: post a fresh card in the Owner DM instead.
+        try {
+          const sent = await this.sendOwnerDmCard(transport, staged.ownerDm, card, terminalUuid)
+          replyMessageId = sent.messageId
+        } catch (err) {
+          this.log(`owner DM terminal card failed for ${requestId}: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      } else if (!patched) {
         const reply = await transport.replyCard({
           messageId: staged.messageId,
           card,
           replyInThread: Boolean(staged.threadId || staged.rootId || staged.chatType === 'group'),
-          uuid: `${requestId}-${outcome}`.slice(0, 50)
+          uuid: terminalUuid
         })
         replyMessageId = reply.messageId
         repliedInThread = reply.repliedInThread
       }
 
-      // Swap OnIt -> DONE reaction on completion.
+      // Swap OnIt -> DONE reaction on completion (in-place mode only; owner-dm stays silent in the group).
       if (staged.reactionId) {
         await transport.deleteReaction(staged.messageId, staged.reactionId)
       }
-      if (outcome === 'completed') {
+      if (outcome === 'completed' && !staged.ownerDm) {
         await transport.addReaction(staged.messageId, 'DONE')
       }
     }
