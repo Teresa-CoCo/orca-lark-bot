@@ -140,6 +140,50 @@ export interface OwnerPairingState {
   ownerDmChatId?: string
   pairedAt?: number
   pendingCode?: PendingPairingCode
+  /**
+   * open_id of the person who confirmed one-click app creation. It is NOT an Owner: it only
+   * becomes `ownerOpenId` when the first DM sender of the same app is exactly this open_id.
+   */
+  expectedOwnerOpenId?: string
+  /** App the expectation belongs to; ignored for any other configured app. */
+  expectedOwnerAppId?: string
+  expectedOwnerSetAt?: number
+  /** Last time a different account DMed the bot while the expectation was pending. */
+  expectedOwnerMismatchAt?: number
+}
+
+export type AppRegistrationState = 'idle' | 'waiting' | 'succeeded' | 'failed' | 'cancelled'
+
+/** One-click Feishu app creation progress, shown in the panel. Never carries secrets. */
+export interface AppRegistrationSnapshot {
+  state: AppRegistrationState
+  /** Link to open and confirm (only while waiting). */
+  verificationUrl?: string
+  startedAt?: number
+  expiresAt?: number
+  brand?: 'feishu' | 'lark'
+  /** Created App ID (succeeded). */
+  appId?: string
+  /** Whether the creator's open_id was returned and stored as the expected Owner. */
+  ownerPrebound?: boolean
+  /** Pre-filled link to add missing scopes/events to the created app. */
+  followUpUrl?: string
+  /** Developer console page of the created app. */
+  consoleUrl?: string
+  errorCode?: string
+  error?: string
+  finishedAt?: number
+}
+
+/** Facts the setup wizard needs from the worker runtime. */
+export interface SetupSnapshot {
+  /** Plugin folder as seen by the running worker, or null when it could not be verified. */
+  pluginDir: string | null
+  /** Absolute path of scripts/mcp-bridge.mjs, or null when unresolved. */
+  mcpBridgePath: string | null
+  pluginDirSource: 'module' | 'cwd' | 'unresolved'
+  /** Last time the Bot's MCP bridge reached the authenticated callback server. */
+  mcpLastSeenAt?: number
 }
 
 export interface ConnectionSnapshot {
@@ -199,4 +243,6 @@ export interface BridgeSnapshot {
   ownerPairing: OwnerPairingState
   recentRequests: RequestSummary[]
   stats: BridgeStats
+  registration: AppRegistrationSnapshot
+  setup: SetupSnapshot
 }

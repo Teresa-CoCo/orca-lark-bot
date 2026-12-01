@@ -2,8 +2,8 @@
 /**
  * Zero-dependency stdio MCP server for Orca Bot (`orca bot tools add`).
  *
- * Register once per Bot:
- *   orca bot tools add "node /abs/path/to/orca-lark-bot/scripts/mcp-bridge.mjs" \
+ * Register once per Bot (the plugin panel's setup wizard prints this with the real path):
+ *   orca bot tools add "node '/abs/path/to/orca-lark-bot/scripts/mcp-bridge.mjs'" \
  *     --name lark-bridge --bot MyBot
  *
  * On each tool call, reads the live loopback endpoint & bearer token from
@@ -107,6 +107,34 @@ async function loadRuntimeDescriptor() {
   }
 }
 
+/**
+ * Best-effort, authenticated "hello" so the plugin's setup wizard can show that this Bot's MCP
+ * tool is wired up. Never writes to stdout and never fails the MCP session.
+ */
+async function announceToWorker() {
+  try {
+    const runtime = await loadRuntimeDescriptor()
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), 3000)
+    timer.unref?.()
+    try {
+      await fetch(`${runtime.callbackUrl}/callback/hello`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${runtime.token}`,
+          'Content-Type': 'application/json'
+        },
+        body: '{}',
+        signal: ctrl.signal
+      })
+    } finally {
+      clearTimeout(timer)
+    }
+  } catch {
+    // Plugin worker not running yet: tool calls report that themselves.
+  }
+}
+
 async function handleToolCall(toolName, args) {
   const route = ROUTE_BY_TOOL[toolName]
   if (!route) {
@@ -164,6 +192,7 @@ async function handleMessage(msg) {
         serverInfo: { name: 'orca-lark-bot-bridge-stdio', version: '0.1.0' }
       }
     })
+    void announceToWorker()
     return
   }
 

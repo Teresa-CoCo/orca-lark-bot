@@ -8,19 +8,32 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { LocalCallbackServer, type CallbackHandlers } from './bot/callback-server'
 import { OrcaWebhookDispatcher, type BotDispatcher } from './bot/webhook-dispatcher'
 import { BridgeEngine } from './bridge-engine'
+import {
+  AppRegistrationClient,
+  AppRegistrationError,
+  buildMinimalAddons,
+  buildPrefillUrl,
+  openBaseForBrand,
+  type AppRegistrationClientOptions,
+  type AppRegistrationResult,
+  type PendingAppRegistration
+} from './lark/app-registration'
 import { createLarkTransport } from './lark/node-sdk-transport'
 import type { LarkTransport, LarkTransportStatus } from './lark/types'
+import { currentModuleUrl, resolvePluginDir, UNRESOLVED_PLUGIN_DIR, type PluginDirInfo } from './plugin-dir'
 import type { SettingsPatch } from './protocol'
 import { findBotRouteByName, resolveBotRoutes } from './routes'
-import { BridgeStore } from './store'
+import { BridgeStore, STORAGE_KEYS } from './store'
 import {
   DEFAULT_REQUEST_TIMEOUT_SEC,
   MAX_REQUEST_TIMEOUT_SEC,
   MIN_REQUEST_TIMEOUT_SEC,
   validateRequestTimeoutSec,
+  type AppRegistrationSnapshot,
   type BridgeSettings,
   type BridgeSnapshot,
   type ConnectionSnapshot,
+  type SetupSnapshot,
   type TransportMode
 } from './types'
 
@@ -33,6 +46,36 @@ export interface WorkerTestOverrides {
   runtimeFilePath?: string | null
   startCallbackServer?: boolean
   now?: () => number
+  /** Mock fetch/sleep/clock for the one-click app creation client. */
+  registrationClient?: AppRegistrationClientOptions
+  /** Skips on-disk plugin folder detection. */
+  pluginDir?: PluginDirInfo
+}
+
+/** Pre-filled on the Feishu confirmation page; `{user}` becomes the confirming user's name. */
+const REGISTRATION_APP_NAME = '{user} 的 Orca Bot'
+const REGISTRATION_APP_DESC = '把飞书私聊/白名单群消息桥接到本机 Orca Bot（Lark Bot Bridge 插件一键创建）'
+/** Persist MCP liveness at most this often; the wizard only needs "seen recently". */
+const MCP_SEEN_PERSIST_INTERVAL_MS = 60_000
+
+function describeRegistrationError(err: unknown): { code: string; message: string } {
+  if (err instanceof AppRegistrationError) {
+    switch (err.code) {
+      case 'access_denied':
+        return { code: err.code, message: '你在飞书确认页拒绝了创建应用，插件配置没有任何改动。' }
+      case 'expired':
+        return { code: err.code, message: '确认链接已过期（10 分钟内有效），请重新点「一键创建飞书机器人」。' }
+      case 'cancelled':
+        return { code: err.code, message: '已取消一键创建，插件配置没有任何改动。' }
+      case 'network':
+        return { code: err.code, message: `无法连接飞书账号服务：${err.message}` }
+      case 'invalid_response':
+        return { code: err.code, message: `飞书返回了无法识别的响应：${err.message}` }
+      case 'server_error':
+        return { code: err.code, message: `飞书拒绝了创建请求：${err.message}` }
+    }
+  }
+  return { code: 'failed', message: `一键创建失败：${err instanceof Error ? err.message : String(err)}` }
 }
 
 let testOverrides: WorkerTestOverrides | null = null
@@ -113,6 +156,14 @@ export class BridgeWorkerController {
   }
   private dispatcher: BotDispatcher
 
+  private registration: AppRegistrationSnapshot = { state: 'idle' }
+  /** Abort handle of the one-click creation in flight; replaced (never reused) per attempt. */
+  private registrationAbort: AbortController | null = null
+  private registrationRun: Promise<void> | null = null
+  private pluginDirInfo: PluginDirInfo = UNRESOLVED_PLUGIN_DIR
+  private mcpLastSeenAt: number | undefined
+  private mcpLastPersistedAt = 0
+
   constructor(orca: OrcaWorkerApi, overrides: WorkerTestOverrides | null) {
     this.orca = orca
     this.overrides = overrides
@@ -142,6 +193,8 @@ export class BridgeWorkerController {
       getTransport: () => this.transport,
       getDispatcher: () => this.dispatcher,
       getConnectionSnapshot: () => this.buildConnectionSnapshot(),
+      getRegistrationSnapshot: () => this.registration,
+      getSetupSnapshot: () => this.buildSetupSnapshot(),
       onSnapshotChanged: (snapshot) => {
         this.pushSnapshot(snapshot)
         void this.syncStatusBar(snapshot)
@@ -222,6 +275,45 @@ export class BridgeWorkerController {
     }
   }
 
+  private nowMs(): number {
+    return (this.overrides?.now ?? Date.now)()
+  }
+
+  private buildSetupSnapshot(): SetupSnapshot {
+    return { ...this.pluginDirInfo, mcpLastSeenAt: this.mcpLastSeenAt }
+  }
+
+  /** Any authenticated request from the Bot's MCP bridge proves the tool is wired up. */
+  private markMcpActivity(): void {
+    const now = this.nowMs()
+    const first = this.mcpLastSeenAt === undefined
+    this.mcpLastSeenAt = now
+    if (first || now - this.mcpLastPersistedAt >= MCP_SEEN_PERSIST_INTERVAL_MS) {
+      this.mcpLastPersistedAt = now
+      void this.orca.storage.set(STORAGE_KEYS.setup, { mcpLastSeenAt: now }).catch(() => undefined)
+      this.engine.emitSnapshot()
+    }
+  }
+
+  private async loadSetupState(): Promise<void> {
+    try {
+      this.pluginDirInfo =
+        this.overrides?.pluginDir ??
+        (await resolvePluginDir({ moduleUrl: currentModuleUrl(), cwd: process.cwd() }))
+    } catch {
+      this.pluginDirInfo = UNRESOLVED_PLUGIN_DIR
+    }
+    try {
+      const raw = await this.orca.storage.get(STORAGE_KEYS.setup)
+      if (raw && typeof raw === 'object' && !Array.isArray(raw) && typeof raw.mcpLastSeenAt === 'number') {
+        this.mcpLastSeenAt = raw.mcpLastSeenAt
+        this.mcpLastPersistedAt = raw.mcpLastSeenAt
+      }
+    } catch {
+      // Missing setup facts only affect the wizard checklist.
+    }
+  }
+
   private buildConnectionSnapshot(): ConnectionSnapshot {
     return {
       ...this.transportStatus,
@@ -271,6 +363,7 @@ export class BridgeWorkerController {
   async start(): Promise<void> {
     this.stopped = false
     await this.reloadConfig()
+    await this.loadSetupState()
     await this.engine.initialize()
 
     this.registerHandlers()
@@ -321,6 +414,10 @@ export class BridgeWorkerController {
   async stop(): Promise<void> {
     this.stopped = true
     this.reconnectQueued = false
+    if (this.registrationAbort) {
+      this.registrationAbort.abort()
+      this.registrationAbort = null
+    }
     for (const d of this.disposables) {
       d.dispose()
     }
@@ -362,7 +459,8 @@ export class BridgeWorkerController {
       port: this.settings.callbackPort,
       runtimeFilePath: this.overrides?.runtimeFilePath,
       handlers,
-      log: (msg) => this.orca.log(msg)
+      log: (msg) => this.orca.log(msg),
+      onActivity: () => this.markMcpActivity()
     })
     const info = await server.start()
     if (this.stopped) {
@@ -464,6 +562,221 @@ export class BridgeWorkerController {
     this.engine.emitSnapshot()
   }
 
+  /**
+   * Persists panel-editable settings (validated first, so a bad timeout never half-applies).
+   * Shared by the panel's "save" and one-click app creation.
+   */
+  private async writeSettingsPatch(patch: SettingsPatch): Promise<void> {
+    const keys = ['appId', 'domain', 'targetBot', 'webhookUrl', 'botRoutes', 'allowedChatIds'] as const
+    let requestTimeoutSec: number | undefined
+    if (patch.requestTimeoutSec !== undefined) {
+      const checked = validateRequestTimeoutSec(patch.requestTimeoutSec)
+      if (!checked.ok) throw new Error(checked.error)
+      requestTimeoutSec = checked.value
+    }
+    this.updatingSettingsFromPanel = true
+    try {
+      for (const key of keys) {
+        const val = patch[key]
+        if (typeof val === 'string') {
+          await this.orca.settings.set(key, val)
+        }
+      }
+      if (requestTimeoutSec !== undefined) {
+        await this.orca.settings.set('requestTimeoutSec', requestTimeoutSec)
+      }
+    } finally {
+      this.updatingSettingsFromPanel = false
+    }
+    await this.reloadConfig()
+  }
+
+  /** Stores the App Secret in `secrets:own` only. Returns whether it changed. */
+  private async writeAppSecret(appSecret: string): Promise<boolean> {
+    const secretChanged = this.appSecret !== appSecret
+    await this.orca.secrets.set(SECRET_APP_SECRET, appSecret)
+    this.appSecret = appSecret
+    if (this.transportStatus.state === 'unconfigured' && this.settings.appId) {
+      this.transportStatus = {
+        ...this.transportStatus,
+        state: 'offline',
+        error: undefined
+      }
+    }
+    return secretChanged
+  }
+
+  /** After credentials/settings were written: start callbacks if needed, push state, reconnect. */
+  private async applyConfigChange(credentialsChanged: boolean): Promise<BridgeSnapshot> {
+    if (this.hasAnyWebhookConfigured() && !this.callbackServer) {
+      await this.ensureCallbackServer()
+    }
+    const snap = this.engine.getSnapshot()
+    this.engine.emitSnapshot()
+    if (this.shouldAutoReconnect(credentialsChanged)) {
+      this.triggerAutoReconnect()
+    }
+    return snap
+  }
+
+  private setRegistration(next: AppRegistrationSnapshot): void {
+    this.registration = next
+    this.engine.emitSnapshot()
+  }
+
+  /** Test helper: resolves once the background one-click creation has settled. */
+  async waitForRegistration(): Promise<void> {
+    while (this.registrationRun) {
+      await this.registrationRun
+    }
+  }
+
+  async startAppRegistration(input: { replaceExisting?: boolean } | undefined): Promise<AppRegistrationSnapshot> {
+    if (this.registrationAbort && this.registration.state === 'waiting') {
+      return this.registration
+    }
+    if (this.hasCredentialsReady() && input?.replaceExisting !== true) {
+      throw Object.assign(
+        new Error('已配置飞书凭证；如要改用新创建的应用，请确认替换当前的 App ID / Secret。'),
+        { code: 'conflict' }
+      )
+    }
+    this.registrationAbort?.abort()
+    const abort = new AbortController()
+    this.registrationAbort = abort
+    const client = new AppRegistrationClient({
+      ...this.overrides?.registrationClient,
+      now: this.overrides?.registrationClient?.now ?? this.overrides?.now,
+      log: (msg) => this.orca.log(msg)
+    })
+
+    let pending: PendingAppRegistration
+    try {
+      pending = await client.begin({
+        addons: buildMinimalAddons(),
+        appName: REGISTRATION_APP_NAME,
+        appDescription: REGISTRATION_APP_DESC,
+        createOnly: true,
+        signal: abort.signal
+      })
+    } catch (err) {
+      if (this.registrationAbort === abort) {
+        this.registrationAbort = null
+        const { code, message } = describeRegistrationError(err)
+        this.orca.log(`one-click Feishu app creation could not start: ${code}`)
+        this.setRegistration({
+          state: code === 'cancelled' ? 'cancelled' : 'failed',
+          errorCode: code,
+          error: message,
+          finishedAt: this.nowMs()
+        })
+      }
+      return this.registration
+    }
+    if (this.registrationAbort !== abort) {
+      return this.registration
+    }
+
+    const startedAt = this.nowMs()
+    this.orca.log(
+      `one-click Feishu app creation: waiting for confirmation (link valid ${Math.round(
+        (pending.expiresAt - startedAt) / 1000
+      )}s)`
+    )
+    this.setRegistration({
+      state: 'waiting',
+      verificationUrl: pending.verificationUrl,
+      startedAt,
+      expiresAt: pending.expiresAt
+    })
+    const run = this.runRegistration(pending, abort).finally(() => {
+      if (this.registrationRun === run) this.registrationRun = null
+    })
+    this.registrationRun = run
+    return this.registration
+  }
+
+  private async runRegistration(pending: PendingAppRegistration, abort: AbortController): Promise<void> {
+    let result: AppRegistrationResult
+    try {
+      result = await pending.waitForResult()
+    } catch (err) {
+      if (this.registrationAbort !== abort) return
+      this.registrationAbort = null
+      const { code, message } = describeRegistrationError(err)
+      this.orca.log(`one-click Feishu app creation ended: ${code}`)
+      this.setRegistration({
+        state: code === 'cancelled' ? 'cancelled' : 'failed',
+        errorCode: code,
+        error: message,
+        finishedAt: this.nowMs()
+      })
+      return
+    }
+    if (this.registrationAbort !== abort || this.stopped) return
+    this.registrationAbort = null
+    await this.applyRegistrationResult(result)
+  }
+
+  /**
+   * Same persistence and reconnect path as saving App ID/domain and App Secret from the panel,
+   * written in one go so the transport never dials with a mismatched App ID / Secret pair.
+   */
+  private async applyRegistrationResult(result: AppRegistrationResult): Promise<void> {
+    const domain = openBaseForBrand(result.brand)
+    try {
+      const prevAppId = this.settings.appId
+      const prevDomain = this.settings.domain
+      await this.writeSettingsPatch({ appId: result.appId, domain })
+      const secretChanged = await this.writeAppSecret(result.appSecret)
+      await this.engine.prebindOwner(result.openId, result.appId)
+      this.registration = {
+        state: 'succeeded',
+        appId: result.appId,
+        brand: result.brand,
+        ownerPrebound: Boolean(result.openId),
+        followUpUrl: buildPrefillUrl(domain, result.appId),
+        consoleUrl: `${domain}/app/${encodeURIComponent(result.appId)}`,
+        finishedAt: this.nowMs()
+      }
+      this.orca.log(
+        `one-click Feishu app created: app_id=${result.appId} brand=${result.brand} owner_prebound=${Boolean(
+          result.openId
+        )}`
+      )
+      await this.applyConfigChange(
+        secretChanged || this.settings.appId !== prevAppId || this.settings.domain !== prevDomain
+      )
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err)
+      this.orca.log(`one-click Feishu app created but saving credentials failed: ${reason}`)
+      this.setRegistration({
+        state: 'failed',
+        appId: result.appId,
+        brand: result.brand,
+        errorCode: 'save_failed',
+        error: `应用已创建（App ID ${result.appId}），但保存凭证失败：${reason}。请在下方手动填写 App ID 与 App Secret（可在飞书开发者后台查看）。`,
+        consoleUrl: `${domain}/app/${encodeURIComponent(result.appId)}`,
+        finishedAt: this.nowMs()
+      })
+    }
+  }
+
+  cancelAppRegistration(): AppRegistrationSnapshot {
+    const abort = this.registrationAbort
+    if (!abort) return this.registration
+    this.registrationAbort = null
+    abort.abort()
+    this.orca.log('one-click Feishu app creation cancelled')
+    this.setRegistration({
+      state: 'cancelled',
+      errorCode: 'cancelled',
+      error: describeRegistrationError(new AppRegistrationError('cancelled', 'cancelled')).message,
+      finishedAt: this.nowMs()
+    })
+    return this.registration
+  }
+
   private registerHandlers(): void {
     this.disposables.push(
       this.orca.panels.handle('bridge.getSnapshot', async () => {
@@ -476,20 +789,8 @@ export class BridgeWorkerController {
         if (!trimmed) {
           throw Object.assign(new Error('App Secret cannot be empty'), { code: 'invalid_params' })
         }
-        const secretChanged = this.appSecret !== trimmed
-        await this.orca.secrets.set(SECRET_APP_SECRET, trimmed)
-        this.appSecret = trimmed
-        if (this.transportStatus.state === 'unconfigured' && this.settings.appId) {
-          this.transportStatus = {
-            ...this.transportStatus,
-            state: 'offline',
-            error: undefined
-          }
-        }
-        this.engine.emitSnapshot()
-        if (this.shouldAutoReconnect(secretChanged)) {
-          this.triggerAutoReconnect()
-        }
+        const secretChanged = await this.writeAppSecret(trimmed)
+        await this.applyConfigChange(secretChanged)
         return { ok: true as const, hasAppSecret: true }
       }),
 
@@ -521,52 +822,23 @@ export class BridgeWorkerController {
       this.orca.panels.handle('bridge.updateSettings', async (patch: SettingsPatch) => {
         const prevAppId = this.settings.appId
         const prevDomain = this.settings.domain
-        const keys = [
-          'appId',
-          'domain',
-          'targetBot',
-          'webhookUrl',
-          'botRoutes',
-          'allowedChatIds'
-        ] as const
-        // Validate before persisting anything so a bad timeout never leaves a half-applied patch.
-        let requestTimeoutSec: number | undefined
-        if (patch.requestTimeoutSec !== undefined) {
-          const checked = validateRequestTimeoutSec(patch.requestTimeoutSec)
-          if (!checked.ok) throw new Error(checked.error)
-          requestTimeoutSec = checked.value
-        }
-        this.updatingSettingsFromPanel = true
-        try {
-          for (const key of keys) {
-            const val = patch[key]
-            if (typeof val === 'string') {
-              await this.orca.settings.set(key, val)
-            }
-          }
-          if (requestTimeoutSec !== undefined) {
-            await this.orca.settings.set('requestTimeoutSec', requestTimeoutSec)
-          }
-        } finally {
-          this.updatingSettingsFromPanel = false
-        }
-        await this.reloadConfig()
-        if (this.hasAnyWebhookConfigured() && !this.callbackServer) {
-          await this.ensureCallbackServer()
-        }
-        const credentialsOrDomainChanged =
+        await this.writeSettingsPatch(patch)
+        return this.applyConfigChange(
           this.settings.appId !== prevAppId || this.settings.domain !== prevDomain
-        const snap = this.engine.getSnapshot()
-        this.engine.emitSnapshot()
-        if (this.shouldAutoReconnect(credentialsOrDomainChanged)) {
-          this.triggerAutoReconnect()
-        }
-        return snap
+        )
       }),
 
       this.orca.panels.handle('bridge.sweepTimeouts', async () => {
         const timedOutIds = await this.engine.sweepTimeouts()
         return { timedOutIds }
+      }),
+
+      this.orca.panels.handle('bridge.startAppRegistration', async (input) => {
+        return this.startAppRegistration(input)
+      }),
+
+      this.orca.panels.handle('bridge.cancelAppRegistration', async () => {
+        return this.cancelAppRegistration()
       })
     )
   }

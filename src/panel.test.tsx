@@ -1,5 +1,6 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
+import { buildMcpToolCommand } from './setup-guide'
 import type { BridgeSnapshot } from './types'
 
 let view: TestPanel | undefined
@@ -50,6 +51,12 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
       notifications: 0,
       dedupedMessages: 0,
       bindingsCount: 0
+    },
+    registration: { state: 'idle' },
+    setup: {
+      pluginDir: '/Users/dev/Library/Application Support/Orca/plugins/lark-bot-bridge',
+      mcpBridgePath: '/Users/dev/Library/Application Support/Orca/plugins/lark-bot-bridge/scripts/mcp-bridge.mjs',
+      pluginDirSource: 'module'
     },
     ...overrides
   }
@@ -218,4 +225,227 @@ test('shows the 600s default request timeout and saves a validated timeout via b
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
+})
+
+const LINK = 'https://open.feishu.cn/page/launcher?user_code=ABCD-EFGH&from=sdk&tp=sdk&createOnly=true'
+
+function codeViews(target: TestPanel): string[] {
+  return target.findAll({ type: 'CodeView' }).map((el) => String(el.props.code))
+}
+
+test('one-click creation: start, waiting link with countdown, open in browser, cancel, and success/failure callouts', async () => {
+  let state = makeSnapshot({
+    appId: '',
+    hasAppSecret: false,
+    webhookConfigured: false,
+    connection: { state: 'unconfigured', since: 1_795_666_800_000, transportKind: 'none' }
+  })
+  const starts: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state,
+      'bridge.startAppRegistration': (input) => {
+        starts.push(input)
+        const registration = {
+          state: 'waiting' as const,
+          verificationUrl: LINK,
+          startedAt: 1_795_666_800_000,
+          expiresAt: 1_795_667_400_000
+        }
+        state = { ...state, registration }
+        return registration
+      },
+      'bridge.cancelAppRegistration': () => {
+        const registration = {
+          state: 'cancelled' as const,
+          errorCode: 'cancelled',
+          error: '已取消一键创建，插件配置没有任何改动。',
+          finishedAt: 1_795_666_900_000
+        }
+        state = { ...state, registration }
+        return registration
+      }
+    },
+    results: { 'shell.openExternal': { opened: true } }
+  })
+
+  view = await mount(panel, { host })
+  // Least-privilege scope list is spelled out before anything is created.
+  assert.ok(view.find({ text: /im:message\.p2p_msg:readonly/ }))
+  await view.press({ text: '一键创建飞书机器人' })
+  assert.deepEqual(starts, [{ replaceExisting: false }])
+
+  // Waiting: the link (copyable), a live countdown, open-in-browser and cancel.
+  assert.ok(codeViews(view).includes(LINK))
+  assert.ok(view.find({ type: 'RelativeTime' }))
+  assert.equal(view.find({ text: '一键创建飞书机器人' }), null, 'no second start while waiting')
+  await view.press({ text: '在浏览器打开' })
+  assert.deepEqual(host.callsOf('shell.openExternal'), [{ url: LINK }])
+
+  await view.press({ text: '取消' })
+  assert.ok(view.find({ text: /已取消一键创建/ }))
+  assert.equal(codeViews(view).includes(LINK), false)
+
+  // Worker pushes success: credentials saved, creator only *expected* as Owner, fix-up links shown.
+  await view.post(
+    'bridge.snapshot',
+    makeSnapshot({
+      appId: 'cli_created_app',
+      hasAppSecret: true,
+      registration: {
+        state: 'succeeded',
+        appId: 'cli_created_app',
+        brand: 'feishu',
+        ownerPrebound: true,
+        followUpUrl: 'https://open.feishu.cn/page/launcher?clientID=cli_created_app&addons=H4sI',
+        consoleUrl: 'https://open.feishu.cn/app/cli_created_app',
+        finishedAt: 1_795_666_950_000
+      },
+      ownerPairing: { expectedOwnerOpenId: 'ou_creator', expectedOwnerAppId: 'cli_created_app', expectedOwnerSetAt: 1_795_666_950_000 }
+    })
+  )
+  assert.ok(view.find({ text: /只有账号核对一致才会自动认主/ }))
+  assert.ok(view.find({ text: 'Awaiting First DM' }))
+  assert.ok(view.find({ type: 'Link', text: '补配置链接' }))
+  assert.ok(view.find({ type: 'Link', text: '打开开发者后台' }))
+  await view.press({ text: '知道了' })
+  assert.equal(view.find({ text: /只有账号核对一致才会自动认主/ }), null)
+
+  // A failure shows the reason and a retry.
+  await view.post(
+    'bridge.snapshot',
+    makeSnapshot({
+      appId: '',
+      registration: {
+        state: 'failed',
+        errorCode: 'access_denied',
+        error: '你在飞书确认页拒绝了创建应用，插件配置没有任何改动。',
+        finishedAt: 1_795_667_000_000
+      }
+    })
+  )
+  assert.ok(view.find({ text: /拒绝了创建应用/ }))
+  assert.ok(view.find({ text: '重新一键创建' }))
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('one-click creation with credentials configured asks to replace explicitly; owner card warns about a non-matching first DM', async () => {
+  const starts: unknown[] = []
+  const state = makeSnapshot({
+    appId: 'cli_existing',
+    hasAppSecret: true,
+    ownerPairing: {
+      expectedOwnerOpenId: 'ou_creator',
+      expectedOwnerAppId: 'cli_existing',
+      expectedOwnerSetAt: 1_795_666_800_000,
+      expectedOwnerMismatchAt: 1_795_666_850_000
+    }
+  })
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state,
+      'bridge.startAppRegistration': (input) => {
+        starts.push(input)
+        return { state: 'idle' as const }
+      },
+      'bridge.revokePairing': () => ({ ok: true as const })
+    }
+  })
+  view = await mount(panel, { host })
+  assert.equal(view.find({ text: '一键创建飞书机器人' }), null)
+  await view.press({ text: '一键新建并替换当前应用' })
+  assert.deepEqual(starts, [{ replaceExisting: true }])
+
+  assert.ok(view.find({ text: 'Awaiting First DM' }))
+  assert.ok(view.find({ text: /有其他飞书账号私聊了机器人，已保持未认主/ }))
+  assert.equal(view.find({ text: '核销配对' })?.disabled, false)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('setup wizard: checklist, ready-to-paste commands with the real plugin path, placeholder fallback, and webhook paste', async () => {
+  let state = makeSnapshot({ webhookConfigured: false, webhookUrlPreview: '', routes: [] })
+  const patches: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state,
+      'bridge.updateSettings': (patch) => {
+        patches.push(patch)
+        state = { ...state, webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…' }
+        return state
+      }
+    }
+  })
+  view = await mount(panel, { host })
+
+  for (const label of ['飞书凭证', '长连接', 'MCP 工具', 'Webhook URL', '已认主']) {
+    const item = view.find({ type: 'ListItem', label })
+    assert.ok(item, `${label} listed`)
+    assert.match(item.text, /待完成/)
+  }
+  assert.ok(view.find({ text: /还差 5 项/ }))
+
+  const commands = codeViews(view)
+  assert.ok(
+    commands.includes(
+      `orca bot tools add "node '/Users/dev/Library/Application Support/Orca/plugins/lark-bot-bridge/scripts/mcp-bridge.mjs'" --name lark-bridge --bot MyBot`
+    ),
+    commands.join('\n---\n')
+  )
+  const automation = commands.find((c) => c.startsWith('orca automations create'))
+  assert.ok(automation)
+  assert.match(automation, /--bot MyBot/)
+  assert.match(automation, /--on "webhook\.call subject-from=body\.request_id pick=body\.request_id,body\.conversation_key/)
+  assert.match(automation, /lark_bridge_notify\(conversation_key/)
+
+  // Not a URL: refused in the panel.
+  await view.type({ label: '粘贴 Webhook URL' }, 'not-a-url')
+  await view.press({ text: '保存 Webhook URL' })
+  assert.equal(patches.length, 0)
+
+  const hook = 'https://hooks.orca.test/webhook/secret-key-123'
+  await view.type({ label: '粘贴 Webhook URL' }, hook, { replace: true })
+  await view.press({ text: '保存 Webhook URL' })
+  assert.deepEqual(patches, [{ webhookUrl: hook }])
+  assert.equal(view.valueOf({ label: '粘贴 Webhook URL' }), '')
+  assert.equal(JSON.stringify(view.tree()).includes('secret-key-123'), false, 'only the masked preview is rendered')
+  assert.match(view.find({ type: 'ListItem', label: 'Webhook URL' })?.text ?? '', /完成/)
+
+  // Plugin folder not verifiable at runtime: placeholder + explanation, never a guessed path.
+  await view.post(
+    'bridge.snapshot',
+    makeSnapshot({
+      targetBot: 'My Bot',
+      setup: { pluginDir: null, mcpBridgePath: null, pluginDirSource: 'unresolved', mcpLastSeenAt: 1_795_666_900_000 }
+    })
+  )
+  assert.ok(
+    codeViews(view).includes(
+      `orca bot tools add "node '<PLUGIN_DIR>/scripts/mcp-bridge.mjs'" --name lark-bridge --bot 'My Bot'`
+    )
+  )
+  assert.ok(view.find({ text: /命令里用了占位符/ }))
+  assert.match(view.find({ type: 'ListItem', label: 'MCP 工具' })?.text ?? '', /完成/)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('setup commands quote paths with spaces and quotes so both the shell and Orca split them correctly', () => {
+  assert.equal(
+    buildMcpToolCommand("/tmp/it's here/scripts/mcp-bridge.mjs", 'MyBot'),
+    // Inside bash double quotes the doubled backslash collapses to one, so Orca receives the
+    // single-quoted path with the usual '\\'' escape and splits it back to /tmp/it's here/....
+    `orca bot tools add "node '/tmp/it'\\\\''s here/scripts/mcp-bridge.mjs'" --name lark-bridge --bot MyBot`
+  )
+  assert.equal(
+    buildMcpToolCommand('/opt/$HOME/x/scripts/mcp-bridge.mjs', '豆芽'),
+    `orca bot tools add "node '/opt/\\$HOME/x/scripts/mcp-bridge.mjs'" --name lark-bridge --bot '豆芽'`
+  )
 })

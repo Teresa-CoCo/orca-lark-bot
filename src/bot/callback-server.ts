@@ -27,6 +27,8 @@ export interface CallbackServerOptions {
   runtimeFilePath?: string | null
   handlers: CallbackHandlers
   log?: (msg: string) => void
+  /** Called after every request that passed bearer auth (MCP bridge liveness for the setup wizard). */
+  onActivity?: () => void
 }
 
 export interface CallbackRuntimeDescriptor {
@@ -161,6 +163,7 @@ export class LocalCallbackServer {
   private readonly runtimeFilePath: string | null
   private readonly handlers: CallbackHandlers
   private readonly log: (msg: string) => void
+  private readonly onActivity: () => void
 
   private server: Server | null = null
   private callbackUrl: string | null = null
@@ -174,6 +177,7 @@ export class LocalCallbackServer {
         : options.runtimeFilePath
     this.handlers = options.handlers
     this.log = options.log ?? (() => undefined)
+    this.onActivity = options.onActivity ?? (() => undefined)
   }
 
   getCallbackUrl(): string | null {
@@ -427,6 +431,12 @@ export class LocalCallbackServer {
       return
     }
 
+    try {
+      this.onActivity()
+    } catch {
+      // Liveness bookkeeping must never break a callback.
+    }
+
     let body: Record<string, unknown>
     try {
       body = await readJsonBody(req)
@@ -437,6 +447,11 @@ export class LocalCallbackServer {
     }
 
     try {
+      if (urlPath === '/callback/hello') {
+        // Sent by scripts/mcp-bridge.mjs when the Bot's agent starts the MCP server.
+        sendJson(res, 200, { ok: true })
+        return
+      }
       if (urlPath === '/callback/progress') {
         const outcome = await this.dispatchCallback('progress', body)
         sendJson(res, this.mapOutcomeStatus(outcome), outcome as unknown as Record<string, unknown>)

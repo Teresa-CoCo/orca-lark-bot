@@ -15,13 +15,18 @@ import type { LarkIncomingMessage, LarkReplyResult, LarkTransport } from './lark
 import { maskWebhookUrl, resolveBotRoutes, summarizeBotRoutes } from './routes'
 import type { BridgeStore } from './store'
 import type {
+  AppRegistrationSnapshot,
   BridgeRequestRecord,
   BridgeSettings,
   BridgeSnapshot,
   ConnectionSnapshot,
   ConversationBinding,
-  RequestSummary
+  RequestSummary,
+  SetupSnapshot
 } from './types'
+
+const IDLE_REGISTRATION: AppRegistrationSnapshot = { state: 'idle' }
+const UNRESOLVED_SETUP: SetupSnapshot = { pluginDir: null, mcpBridgePath: null, pluginDirSource: 'unresolved' }
 
 export interface BridgeEngineOptions {
   store: BridgeStore
@@ -30,6 +35,10 @@ export interface BridgeEngineOptions {
   getTransport: () => LarkTransport | null
   getDispatcher: () => BotDispatcher
   getConnectionSnapshot: () => ConnectionSnapshot
+  /** One-click app creation progress (worker-owned, in memory). */
+  getRegistrationSnapshot?: () => AppRegistrationSnapshot
+  /** Setup wizard facts (plugin folder, MCP bridge liveness). */
+  getSetupSnapshot?: () => SetupSnapshot
   onSnapshotChanged?: (snapshot: BridgeSnapshot) => void
   onNotify?: (title: string, body: string) => void
   now?: () => number
@@ -68,6 +77,8 @@ export class BridgeEngine {
   private readonly getTransport: () => LarkTransport | null
   private readonly getDispatcher: () => BotDispatcher
   private readonly getConnectionSnapshot: () => ConnectionSnapshot
+  private readonly getRegistrationSnapshot: () => AppRegistrationSnapshot
+  private readonly getSetupSnapshot: () => SetupSnapshot
   private readonly onSnapshotChanged?: (snapshot: BridgeSnapshot) => void
   private readonly onNotify?: (title: string, body: string) => void
   private readonly now: () => number
@@ -84,6 +95,8 @@ export class BridgeEngine {
     this.getTransport = options.getTransport
     this.getDispatcher = options.getDispatcher
     this.getConnectionSnapshot = options.getConnectionSnapshot
+    this.getRegistrationSnapshot = options.getRegistrationSnapshot ?? (() => IDLE_REGISTRATION)
+    this.getSetupSnapshot = options.getSetupSnapshot ?? (() => UNRESOLVED_SETUP)
     this.onSnapshotChanged = options.onSnapshotChanged
     this.onNotify = options.onNotify
     this.now = options.now ?? (() => Date.now())
@@ -191,6 +204,8 @@ export class BridgeEngine {
       allowedChatIds: parseAllowedChatIds(settings.allowedChatIds),
       requestTimeoutSec: settings.requestTimeoutSec,
       ownerPairing: this.store.getOwnerState(),
+      registration: this.getRegistrationSnapshot(),
+      setup: this.getSetupSnapshot(),
       recentRequests,
       stats: {
         totalRequests,
@@ -228,6 +243,21 @@ export class BridgeEngine {
   }
 
   /**
+   * After one-click app creation: forget any Owner/pairing of the previous app (its open_ids can
+   * never match senders of the new app) and remember the creator's open_id as the *expected* Owner.
+   * The expectation grants nothing by itself; see `evaluateIncomingMessage`.
+   */
+  async prebindOwner(openId: string | undefined, appId: string): Promise<void> {
+    await this.store.load()
+    await this.store.saveOwnerState(
+      openId
+        ? { expectedOwnerOpenId: openId, expectedOwnerAppId: appId, expectedOwnerSetAt: this.now() }
+        : {}
+    )
+    this.emitSnapshot()
+  }
+
+  /**
    * Entry point for every incoming Feishu `im.message.receive_v1` event.
    * Deduplicates by `message_id`, enforces DM pairing / owner allowlist / group opt-in rules,
    * persists conversation binding, sends initial reaction & progress card, and dispatches to Bot.
@@ -261,6 +291,7 @@ export class BridgeEngine {
       defaultRoute,
       routes,
       botOpenId: conn.botOpenId,
+      appId: settings.appId,
       now: currentNow
     })
 
@@ -278,7 +309,12 @@ export class BridgeEngine {
           uuid: `pair-${msg.messageId}`.slice(0, 50)
         })
       }
-      this.onNotify?.('Lark Bot 已完成 Owner 配对', `已绑定 Owner: ${msg.senderOpenId}`)
+      this.onNotify?.(
+        'Lark Bot 已完成 Owner 配对',
+        decision.via === 'prebound'
+          ? `首次私聊账号与一键创建者一致，已绑定 Owner: ${msg.senderOpenId}`
+          : `已绑定 Owner: ${msg.senderOpenId}`
+      )
       this.emitSnapshot()
       return { handled: true, reason: 'pair_success' }
     }

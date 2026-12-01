@@ -15,7 +15,9 @@ export const STORAGE_KEYS = {
   dedupe: 'bridge:dedupe:v1',
   bindings: 'bridge:bindings:v1',
   requests: 'bridge:requests:v1',
-  owner: 'bridge:owner:v1'
+  owner: 'bridge:owner:v1',
+  /** Setup wizard facts that survive restarts (MCP bridge last seen). */
+  setup: 'bridge:setup:v1'
 } as const
 
 const MAX_DEDUPE_ENTRIES = 1000

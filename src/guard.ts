@@ -178,6 +178,8 @@ export type GuardDecision =
       action: 'pair_success'
       nextOwnerState: OwnerPairingState
       replyText: string
+      /** `code`: a valid `/pair` code; `prebound`: sender matched the one-click creator's open_id. */
+      via: 'code' | 'prebound'
     }
   | {
       action: 'reply_only'
@@ -203,6 +205,8 @@ export interface GuardContext {
   defaultRoute: BotRouteEntry
   routes: readonly BotRouteEntry[]
   botOpenId?: string
+  /** Currently configured Feishu App ID; a pre-bound expected Owner only counts for this app. */
+  appId?: string
   now: number
 }
 
@@ -249,6 +253,7 @@ function evaluatePairingVerification(
   if (attempt === pending.code) {
     return {
       action: 'pair_success',
+      via: 'code',
       nextOwnerState: {
         ownerOpenId: msg.senderOpenId,
         ownerDmChatId: msg.chatId,
@@ -279,6 +284,38 @@ function evaluatePairingVerification(
 }
 
 /**
+ * DM while no Owner is paired. A one-click creator's open_id (`expectedOwnerOpenId`) is only a
+ * hint: it becomes the Owner solely when this DM's authenticated sender is exactly that open_id
+ * under the same configured app. Anyone else gets the normal `/pair` flow (and the mismatch is
+ * recorded so the panel can tell the user to pair with a code); nobody is paired implicitly.
+ */
+function evaluateUnpairedDm(msg: LarkIncomingMessage, ctx: GuardContext): GuardDecision {
+  const { ownerState, now, defaultRoute } = ctx
+  const expected = ownerState.expectedOwnerOpenId
+  const sameApp = Boolean(expected && ctx.appId && ownerState.expectedOwnerAppId === ctx.appId)
+  if (sameApp && msg.senderOpenId === expected) {
+    return {
+      action: 'pair_success',
+      via: 'prebound',
+      nextOwnerState: {
+        ownerOpenId: msg.senderOpenId,
+        ownerDmChatId: msg.chatId,
+        pairedAt: now
+      },
+      replyText: `已自动完成 Owner 认主：你就是一键创建这个飞书机器人的账号。请重新发送你的需求，或在白名单群内 \`@机器人 /${defaultRoute.name} <需求>\` 触发。`
+    }
+  }
+  const decision = evaluatePairingVerification(msg, ownerState, now, defaultRoute.name)
+  if (sameApp && decision.action === 'reply_only') {
+    return {
+      ...decision,
+      nextOwnerState: { ...(decision.nextOwnerState ?? ownerState), expectedOwnerMismatchAt: now }
+    }
+  }
+  return decision
+}
+
+/**
  * Evaluates access control, 6-digit DM owner pairing, already-paired `/pair` interception,
  * DM direct passthrough + `/<BotName>` multi-bot routing, and opt-in group allowlist
  * (`@bot /<BotName> ...`) rules.
@@ -297,7 +334,7 @@ export function evaluateIncomingMessage(
   if (msg.chatType === 'p2p') {
     // Unpaired state: only accept 6-digit pairing code in DM; never wake Bot.
     if (!ownerState.ownerOpenId) {
-      return evaluatePairingVerification(msg, ownerState, now, defaultRoute.name)
+      return evaluateUnpairedDm(msg, ctx)
     }
 
     // Already paired: non-owner DM either validates an active pairing code (if generated) or is rejected.

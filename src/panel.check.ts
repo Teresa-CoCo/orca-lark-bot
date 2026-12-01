@@ -15,6 +15,28 @@ export default defineCheck({
       webhookUrl: ''
     }
   },
+  oneclick_awaiting_first_dm: {
+    // After one-click creation: credentials saved, creator only expected as Owner, MCP tool seen.
+    settings: {
+      autoConnect: false,
+      appId: 'cli_example_created_app',
+      domain: 'https://open.feishu.cn',
+      targetBot: 'MyBot',
+      webhookUrl: ''
+    },
+    secrets: {
+      [SECRET_APP_SECRET]: 'example_placeholder_secret'
+    },
+    storage: {
+      [STORAGE_KEYS.owner]: {
+        expectedOwnerOpenId: 'ou_example_creator',
+        expectedOwnerAppId: 'cli_example_created_app',
+        expectedOwnerSetAt: NOW - 120_000,
+        expectedOwnerMismatchAt: NOW - 30_000
+      },
+      [STORAGE_KEYS.setup]: { mcpLastSeenAt: NOW - 60_000 }
+    }
+  },
   paired_idle: {
     settings: {
       autoConnect: false,
