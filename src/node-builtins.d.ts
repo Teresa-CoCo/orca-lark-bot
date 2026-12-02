@@ -5,17 +5,26 @@
 declare const process: {
   readonly pid: number
   readonly env: Record<string, string | undefined>
+  cwd(): string
 }
 
+type NodeBufferEncoding = 'utf8' | 'base64' | 'base64url' | 'hex'
+type NodeBufferLike = Uint8Array & { toString(encoding?: NodeBufferEncoding): string }
+
 interface BufferConstructor {
-  from(input: string, encoding?: 'utf8' | 'base64' | 'hex'): Uint8Array & { toString(encoding?: 'utf8' | 'base64' | 'hex'): string }
-  from(input: Uint8Array | ArrayBuffer | readonly number[]): Uint8Array & { toString(encoding?: 'utf8' | 'base64' | 'hex'): string }
-  concat(list: readonly Uint8Array[]): Uint8Array & { toString(encoding?: 'utf8' | 'base64' | 'hex'): string }
+  from(input: string, encoding?: NodeBufferEncoding): NodeBufferLike
+  from(input: Uint8Array | ArrayBuffer | readonly number[]): NodeBufferLike
+  concat(list: readonly Uint8Array[]): NodeBufferLike
 }
 
 declare const Buffer: BufferConstructor
 
 declare module 'node:crypto' {
+  export interface Hash {
+    update(data: string): Hash
+    digest(encoding: 'hex'): string
+  }
+  export function createHash(algorithm: 'sha256'): Hash
   export function randomBytes(size: number): Uint8Array & { toString(encoding: 'hex' | 'base64'): string }
   export function randomInt(min: number, max: number): number
   export function randomUUID(): string
@@ -70,6 +79,16 @@ declare module 'node:fs/promises' {
   export function rename(oldPath: string, newPath: string): Promise<void>
   export function unlink(path: string): Promise<void>
   export function readFile(path: string, encoding: 'utf8'): Promise<string>
+  export function access(path: string): Promise<void>
+}
+
+declare module 'node:zlib' {
+  export function gzipSync(input: Uint8Array | string): NodeBufferLike
+  export function gunzipSync(input: Uint8Array): NodeBufferLike
+}
+
+declare module 'node:url' {
+  export function fileURLToPath(url: string): string
 }
 
 declare module 'node:os' {

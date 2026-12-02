@@ -447,3 +447,58 @@ test('R3-P1-2: SDK publishes connected only at the real handshake (onReady), whi
   assert.equal(replies.length, 2)
   assert.equal(controller.store.getRequest('req_b')?.status, 'posted')
 })
+
+test('sync: owner-dm late results and lark_bridge_notify stay in the Owner DM; a late result clears a pending timeout delivery', async () => {
+  const { worker, transport, dispatched, controller, advance } = await setup({ settings: { groupReplyMode: 'owner-dm' } })
+  await transport.simulateIncoming(msg({ messageId: 'om_late', text: '@_user_1 /Rotta 慢任务', mentions: BOT_MENTION }))
+  const { request_id: reqId, conversation_key: convKey } = dispatched[0].payload
+
+  // Timeout while Feishu is unreachable: the outcome is durable, delivery is pending.
+  transport.failPatchForMessageIds.add(transport.sentCards[0].messageId)
+  transport.failSendCardForReceiveIds.add('oc_owner_dm')
+  transport.failSendCardForReceiveIds.add('ou_owner')
+  advance(31_000)
+  assert.deepEqual((await worker.request('bridge.sweepTimeouts')).timedOutIds, [reqId])
+  assert.equal(controller.store.getRequest(reqId)?.status, 'timeout')
+  assert.ok(controller.store.getRequest(reqId)?.deliveryError)
+  transport.failPatchForMessageIds.clear()
+  transport.failSendCardForReceiveIds.clear()
+
+  // Late complete: one new card in the Owner DM (with jump-back link), nothing in the group.
+  const late = await controller.engine.handleBotComplete({ requestId: reqId, answer: 'FINAL_LATE' })
+  assert.equal(late.ok, true)
+  assert.equal(late.delivery, 'new_message')
+  const lateCard = transport.sentCards.at(-1)!
+  assert.deepEqual(lateCard.target, { receiveIdType: 'chat_id', receiveId: 'oc_owner_dm' })
+  assert.match(JSON.stringify(lateCard.card), /FINAL_LATE/)
+  assert.match(JSON.stringify(lateCard.card), /applink\.feishu\.cn/)
+  assert.equal(transport.cardReplies.length, 0)
+  assert.equal(transport.cardSends.filter((s) => s.chatId === 'oc_grp').length, 0)
+  assert.equal(transport.reactions.length, 0)
+  const settled = controller.store.getRequest(reqId)
+  assert.equal(settled?.status, 'posted')
+  assert.equal(settled?.deliveredLate, true)
+  assert.equal(settled?.deliveryError, undefined)
+  // Delivered once; the pending timeout card is no longer flushed.
+  assert.equal((await controller.engine.handleBotComplete({ requestId: reqId, answer: 'AGAIN' })).code, 'already_settled')
+  assert.deepEqual(await controller.engine.flushPendingDeliveries(), [])
+
+  // Proactive notify on the group conversation goes to the Owner DM in owner-dm mode.
+  const cardsBefore = transport.sentCards.length
+  const pushed = await controller.engine.handleBotNotify({ conversationKey: convKey, text: 'NOTIFY_PRIVATE' })
+  assert.equal(pushed.ok, true)
+  assert.equal(transport.sentCards.length, cardsBefore + 1)
+  const notifyCard = transport.sentCards.at(-1)!
+  assert.deepEqual(notifyCard.target, { receiveIdType: 'chat_id', receiveId: 'oc_owner_dm' })
+  assert.match(JSON.stringify(notifyCard.card), /NOTIFY_PRIVATE/)
+  assert.match(JSON.stringify(notifyCard.card), /applink\.feishu\.cn/)
+  assert.equal(transport.cardReplies.length, 0)
+  assert.equal(transport.reactions.length, 0)
+
+  // Switching back to in-place: the same conversation is notified in the group thread again.
+  await worker.request('bridge.updateSettings', { groupReplyMode: 'in-place' })
+  assert.equal((await controller.engine.handleBotNotify({ conversationKey: convKey, text: 'NOTIFY_GROUP' })).ok, true)
+  assert.equal(transport.cardReplies.at(-1)?.targetMessageId, 'om_late')
+  assert.match(JSON.stringify(transport.cardReplies.at(-1)?.card), /NOTIFY_GROUP/)
+  assert.deepEqual(worker.refusals, [])
+})

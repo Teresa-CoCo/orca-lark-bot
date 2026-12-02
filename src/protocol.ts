@@ -1,5 +1,5 @@
 // The panel <-> worker contract, declared once so src/panel.tsx and src/worker.ts stay typed.
-import type { BridgeSettings, BridgeSnapshot, ConnectionState } from './types'
+import type { AppRegistrationSnapshot, BridgeSettings, BridgeSnapshot, ConnectionState } from './types'
 
 export type SettingsPatch = Partial<
   Pick<
@@ -51,6 +51,20 @@ declare module 'orca' {
     /** Sweeps overdue in-flight requests and transitions them to timeout -> posted. */
     'bridge.sweepTimeouts': {
       output: { timedOutIds: string[] }
+    }
+    /**
+     * Starts one-click Feishu app creation (least-privilege scopes + im.message.receive_v1) and
+     * returns at once with the confirmation link; progress arrives in `bridge.snapshot`. When
+     * credentials already exist it is refused with `conflict` unless `replaceExisting` is true.
+     * While a creation is waiting, returns that one instead of starting another.
+     */
+    'bridge.startAppRegistration': {
+      input: { replaceExisting?: boolean }
+      output: AppRegistrationSnapshot
+    }
+    /** Cancels a waiting one-click creation (no-op otherwise). */
+    'bridge.cancelAppRegistration': {
+      output: AppRegistrationSnapshot
     }
   }
 

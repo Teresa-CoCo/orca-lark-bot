@@ -57,6 +57,8 @@ export interface BuildProgressCardParams {
   progressHistory?: readonly ProgressEntry[]
   finalAnswer?: string
   errorMessage?: string
+  /** Optional grey note shown above the body (e.g. late delivery after timeout). */
+  note?: string
   /** Set for group requests answered in the Owner DM: adds a source note + jump-back button. */
   source?: { chatId: string; domain: string }
 }
@@ -163,7 +165,11 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
   }
 
   return fitCard(mainText, (content) => {
-    const elements: Record<string, unknown>[] = [{ tag: 'markdown', content }]
+    const elements: Record<string, unknown>[] = []
+    if (params.note?.trim()) {
+      elements.push({ tag: 'markdown', content: `<font color="grey">${truncate(params.note, 300)}</font>` })
+    }
+    elements.push({ tag: 'markdown', content })
     if (params.source) {
       elements.push(...sourceElements(params.source))
     }
@@ -190,4 +196,42 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
       }
     }
   })
+}
+
+/**
+ * Builds the card for a proactive Bot -> Feishu push (`lark_bridge_notify`), styled like the
+ * final-answer card so async results read the same as synchronous ones.
+ */
+export function buildNotifyCard(params: {
+  botName: string
+  notifyId: string
+  text: string
+  /** Set when a group conversation is notified privately in the Owner DM (owner-dm mode). */
+  source?: { chatId: string; domain: string }
+}): Record<string, unknown> {
+  return {
+    schema: '2.0',
+    config: {
+      wide_screen_mode: true,
+      update_multi: true
+    },
+    header: {
+      template: 'indigo',
+      title: {
+        tag: 'plain_text',
+        content: `${params.botName} · 消息推送`
+      }
+    },
+    body: {
+      elements: [
+        { tag: 'markdown', content: truncate(params.text, 12000) },
+        { tag: 'hr' },
+        {
+          tag: 'markdown',
+          content: `<font color="grey">Bot: ${params.botName} · Notify: \`${params.notifyId}\` · Status: NOTIFY</font>`
+        },
+        ...(params.source ? sourceElements(params.source) : [])
+      ]
+    }
+  }
 }

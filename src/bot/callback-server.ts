@@ -7,14 +7,19 @@ import { dirname, join } from 'node:path'
 export interface CallbackOutcome {
   ok: boolean
   /** `delivery_failed`: the result was recorded but could not be posted to Feishu yet (retried on reconnect). */
-  code?: 'not_found' | 'already_settled' | 'invalid_params' | 'delivery_failed'
+  code?: 'not_found' | 'already_settled' | 'invalid_params' | 'forbidden' | 'unavailable' | 'delivery_failed'
   message?: string
+  /** `new_message`: delivered as a fresh Feishu message (proactive notify or late complete/fail after timeout). */
+  delivery?: 'new_message'
+  /** Opaque id of a proactive notify record (shown in the panel request flow). */
+  notify_id?: string
 }
 
 export interface CallbackHandlers {
   onProgress(input: { requestId: string; text: string; stage?: string }): Promise<CallbackOutcome>
   onComplete(input: { requestId: string; answer: string }): Promise<CallbackOutcome>
   onFail(input: { requestId: string; error: string }): Promise<CallbackOutcome>
+  onNotify(input: { conversationKey: string; text: string }): Promise<CallbackOutcome>
 }
 
 export interface CallbackServerOptions {
@@ -23,6 +28,8 @@ export interface CallbackServerOptions {
   runtimeFilePath?: string | null
   handlers: CallbackHandlers
   log?: (msg: string) => void
+  /** Called after every request that passed bearer auth (MCP bridge liveness for the setup wizard). */
+  onActivity?: () => void
 }
 
 export interface CallbackRuntimeDescriptor {
@@ -105,7 +112,7 @@ const MCP_TOOLS = [
   {
     name: 'lark_bridge_complete',
     description:
-      'Finish a Feishu request by delivering the final answer to the original Feishu message/thread bound to `request_id`.',
+      'Finish a Feishu request by delivering the final answer to the original Feishu message/thread bound to `request_id`. If the request already timed out, the answer is posted to the same conversation as a new message.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -118,7 +125,7 @@ const MCP_TOOLS = [
   {
     name: 'lark_bridge_fail',
     description:
-      'Mark a Feishu request as failed and show a clear error state on the Feishu card bound to `request_id`.',
+      'Mark a Feishu request as failed and show a clear error state on the Feishu card bound to `request_id`. If the request already timed out, the error is posted to the same conversation as a new message.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -126,6 +133,22 @@ const MCP_TOOLS = [
         error: { type: 'string', description: 'Human-readable failure reason.' }
       },
       required: ['request_id', 'error']
+    }
+  },
+  {
+    name: 'lark_bridge_notify',
+    description:
+      'Proactively send a new Markdown message to the Feishu conversation identified by `conversation_key`, at any time (no active request needed: after complete, timeout, or plugin restart). Only the paired Owner DM and groups still in the allowlist are reachable.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversation_key: {
+          type: 'string',
+          description: 'Opaque conversation_key from an earlier Feishu webhook payload.'
+        },
+        text: { type: 'string', description: 'Markdown message to post into that Feishu conversation.' }
+      },
+      required: ['conversation_key', 'text']
     }
   }
 ]
@@ -141,6 +164,7 @@ export class LocalCallbackServer {
   private readonly runtimeFilePath: string | null
   private readonly handlers: CallbackHandlers
   private readonly log: (msg: string) => void
+  private readonly onActivity: () => void
 
   private server: Server | null = null
   private callbackUrl: string | null = null
@@ -154,6 +178,7 @@ export class LocalCallbackServer {
         : options.runtimeFilePath
     this.handlers = options.handlers
     this.log = options.log ?? (() => undefined)
+    this.onActivity = options.onActivity ?? (() => undefined)
   }
 
   getCallbackUrl(): string | null {
@@ -277,9 +302,20 @@ export class LocalCallbackServer {
   }
 
   private async dispatchCallback(
-    kind: 'progress' | 'complete' | 'fail',
+    kind: 'progress' | 'complete' | 'fail' | 'notify',
     body: Record<string, unknown>
   ): Promise<CallbackOutcome> {
+    if (kind === 'notify') {
+      const conversationKey = typeof body.conversation_key === 'string' ? body.conversation_key.trim() : ''
+      if (!conversationKey) {
+        return { ok: false, code: 'invalid_params', message: 'Missing required string field: conversation_key' }
+      }
+      const text = typeof body.text === 'string' ? body.text : ''
+      if (!text.trim()) {
+        return { ok: false, code: 'invalid_params', message: 'Missing required string field: text' }
+      }
+      return this.handlers.onNotify({ conversationKey, text })
+    }
     const requestId = typeof body.request_id === 'string' ? body.request_id.trim() : ''
     if (!requestId) {
       return { ok: false, code: 'invalid_params', message: 'Missing required string field: request_id' }
@@ -307,6 +343,8 @@ export class LocalCallbackServer {
     if (outcome.ok) return 200
     if (outcome.code === 'not_found') return 404
     if (outcome.code === 'already_settled') return 409
+    if (outcome.code === 'forbidden') return 403
+    if (outcome.code === 'unavailable') return 503
     if (outcome.code === 'delivery_failed') return 502
     return 400
   }
@@ -349,6 +387,8 @@ export class LocalCallbackServer {
         outcome = await this.dispatchCallback('complete', args)
       } else if (toolName === 'lark_bridge_fail') {
         outcome = await this.dispatchCallback('fail', args)
+      } else if (toolName === 'lark_bridge_notify') {
+        outcome = await this.dispatchCallback('notify', args)
       } else {
         return {
           jsonrpc: '2.0',
@@ -392,6 +432,12 @@ export class LocalCallbackServer {
       return
     }
 
+    try {
+      this.onActivity()
+    } catch {
+      // Liveness bookkeeping must never break a callback.
+    }
+
     let body: Record<string, unknown>
     try {
       body = await readJsonBody(req)
@@ -402,6 +448,11 @@ export class LocalCallbackServer {
     }
 
     try {
+      if (urlPath === '/callback/hello') {
+        // Sent by scripts/mcp-bridge.mjs when the Bot's agent starts the MCP server.
+        sendJson(res, 200, { ok: true })
+        return
+      }
       if (urlPath === '/callback/progress') {
         const outcome = await this.dispatchCallback('progress', body)
         sendJson(res, this.mapOutcomeStatus(outcome), outcome as unknown as Record<string, unknown>)
@@ -414,6 +465,11 @@ export class LocalCallbackServer {
       }
       if (urlPath === '/callback/fail') {
         const outcome = await this.dispatchCallback('fail', body)
+        sendJson(res, this.mapOutcomeStatus(outcome), outcome as unknown as Record<string, unknown>)
+        return
+      }
+      if (urlPath === '/callback/notify') {
+        const outcome = await this.dispatchCallback('notify', body)
         sendJson(res, this.mapOutcomeStatus(outcome), outcome as unknown as Record<string, unknown>)
         return
       }

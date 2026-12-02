@@ -15,6 +15,28 @@ export default defineCheck({
       webhookUrl: ''
     }
   },
+  oneclick_awaiting_first_dm: {
+    // After one-click creation: credentials saved, creator only expected as Owner, MCP tool seen.
+    settings: {
+      autoConnect: false,
+      appId: 'cli_example_created_app',
+      domain: 'https://open.feishu.cn',
+      targetBot: 'MyBot',
+      webhookUrl: ''
+    },
+    secrets: {
+      [SECRET_APP_SECRET]: 'example_placeholder_secret'
+    },
+    storage: {
+      [STORAGE_KEYS.owner]: {
+        expectedOwnerOpenId: 'ou_example_creator',
+        expectedOwnerAppId: 'cli_example_created_app',
+        expectedOwnerSetAt: NOW - 120_000,
+        expectedOwnerMismatchAt: NOW - 30_000
+      },
+      [STORAGE_KEYS.setup]: { mcpLastSeenAt: NOW - 60_000 }
+    }
+  },
   paired_idle: {
     settings: {
       autoConnect: false,
@@ -102,6 +124,26 @@ export default defineCheck({
           createdAt: NOW - 60_000,
           updatedAt: NOW - 45_000,
           deadlineAt: NOW + 240_000
+        },
+        {
+          requestId: 'ntf_demo_1',
+          kind: 'notify',
+          messageId: 'om_msg_1',
+          chatId: 'oc_example_dm',
+          chatType: 'p2p',
+          conversationKey: 'conv_0f4c2a9e8b7d6c5a4f3e2d1c0b9a8f7e',
+          senderOpenId: '',
+          senderName: 'MyBot',
+          rawText: '夜间回归已跑完：412 通过，0 失败。',
+          promptText: '夜间回归已跑完：412 通过，0 失败。',
+          targetBot: 'MyBot',
+          status: 'posted',
+          outcome: 'completed',
+          progressHistory: [],
+          createdAt: NOW - 30_000,
+          updatedAt: NOW - 30_000,
+          postedAt: NOW - 30_000,
+          deadlineAt: NOW - 30_000
         }
       ]
     }

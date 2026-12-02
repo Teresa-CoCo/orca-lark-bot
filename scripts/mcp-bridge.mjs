@@ -2,8 +2,8 @@
 /**
  * Zero-dependency stdio MCP server for Orca Bot (`orca bot tools add`).
  *
- * Register once per Bot:
- *   orca bot tools add "node /abs/path/to/orca-lark-bot/scripts/mcp-bridge.mjs" \
+ * Register once per Bot (the plugin panel's setup wizard prints this with the real path):
+ *   orca bot tools add "node '/abs/path/to/orca-lark-bot/scripts/mcp-bridge.mjs'" \
  *     --name lark-bridge --bot MyBot
  *
  * On each tool call, reads the live loopback endpoint & bearer token from
@@ -38,7 +38,7 @@ const TOOLS = [
   {
     name: 'lark_bridge_complete',
     description:
-      'Deliver the final Markdown answer back to the exact Feishu message/thread bound to request_id.',
+      'Deliver the final Markdown answer back to the exact Feishu message/thread bound to request_id. If the request already timed out, the answer is posted to the same conversation as a new message (result reports delivery "new_message").',
     inputSchema: {
       type: 'object',
       properties: {
@@ -51,7 +51,7 @@ const TOOLS = [
   {
     name: 'lark_bridge_fail',
     description:
-      'Mark a Feishu request as failed and surface the error on its bound Feishu card.',
+      'Mark a Feishu request as failed and surface the error on its bound Feishu card. If the request already timed out, the error is posted to the same conversation as a new message.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -60,13 +60,30 @@ const TOOLS = [
       },
       required: ['request_id', 'error']
     }
+  },
+  {
+    name: 'lark_bridge_notify',
+    description:
+      'Proactively send a new Markdown message to the Feishu conversation identified by conversation_key, at any time: no active request_id needed, works after complete, timeout, or plugin restart. Use it to push async results (worker output, scheduled jobs). Only the paired Owner DM and groups still in the allowlist are reachable; unknown or revoked conversation_keys are rejected.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversation_key: {
+          type: 'string',
+          description: 'Opaque conversation_key from an earlier Feishu webhook payload (keep it for later turns).'
+        },
+        text: { type: 'string', description: 'Markdown message to post into that Feishu conversation.' }
+      },
+      required: ['conversation_key', 'text']
+    }
   }
 ]
 
 const ROUTE_BY_TOOL = {
   lark_bridge_report_progress: '/callback/progress',
   lark_bridge_complete: '/callback/complete',
-  lark_bridge_fail: '/callback/fail'
+  lark_bridge_fail: '/callback/fail',
+  lark_bridge_notify: '/callback/notify'
 }
 
 function writeResponse(message) {
@@ -87,6 +104,34 @@ async function loadRuntimeDescriptor() {
         err instanceof Error ? err.message : String(err)
       }`
     )
+  }
+}
+
+/**
+ * Best-effort, authenticated "hello" so the plugin's setup wizard can show that this Bot's MCP
+ * tool is wired up. Never writes to stdout and never fails the MCP session.
+ */
+async function announceToWorker() {
+  try {
+    const runtime = await loadRuntimeDescriptor()
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), 3000)
+    timer.unref?.()
+    try {
+      await fetch(`${runtime.callbackUrl}/callback/hello`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${runtime.token}`,
+          'Content-Type': 'application/json'
+        },
+        body: '{}',
+        signal: ctrl.signal
+      })
+    } finally {
+      clearTimeout(timer)
+    }
+  } catch {
+    // Plugin worker not running yet: tool calls report that themselves.
   }
 }
 
@@ -147,6 +192,7 @@ async function handleMessage(msg) {
         serverInfo: { name: 'orca-lark-bot-bridge-stdio', version: '0.1.0' }
       }
     })
+    void announceToWorker()
     return
   }
 

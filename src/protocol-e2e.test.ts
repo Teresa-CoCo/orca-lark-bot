@@ -80,9 +80,10 @@ test('pbbp2.Frame protobuf codec round-trips frames and reassembles split fragme
   assert.equal(incoming.mentions[0]?.openId, 'ou_bot')
 })
 
-test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers progress/complete to LocalCallbackServer', async () => {
+test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers progress/complete/notify to LocalCallbackServer', async () => {
   const receivedProgress: Array<{ requestId: string; text: string; stage?: string }> = []
   const receivedCompletes: Array<{ requestId: string; answer: string }> = []
+  const receivedNotifies: Array<{ conversationKey: string; text: string }> = []
   const runtimeFilePath = join(tmpdir(), `orca-lark-bridge-test-${process.pid}-${Date.now()}.json`)
 
   const server = new LocalCallbackServer({
@@ -99,11 +100,18 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
       },
       async onFail() {
         return { ok: true }
+      },
+      async onNotify(input) {
+        if (input.conversationKey === 'conv_revoked') {
+          return { ok: false, code: 'forbidden', message: 'This group conversation is no longer in the allowedChatIds allowlist.' }
+        }
+        receivedNotifies.push(input)
+        return { ok: true, delivery: 'new_message', notify_id: 'ntf_test_1' }
       }
     }
   })
 
-  const { callbackUrl } = await server.start()
+  const { callbackUrl, token } = await server.start()
   try {
     // 1. Unauthorized HTTP request MUST be rejected with 401.
     const unauth = await fetch(`${callbackUrl}/callback/complete`, {
@@ -112,6 +120,17 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
       body: JSON.stringify({ request_id: 'req_1', answer: 'nope' })
     })
     assert.equal(unauth.status, 401)
+
+    // 1b. Authenticated /callback/notify maps guard outcomes to HTTP status codes.
+    const postNotify = (body: Record<string, unknown>): Promise<Response> =>
+      fetch(`${callbackUrl}/callback/notify`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      })
+    assert.equal((await postNotify({ text: 'missing key' })).status, 400)
+    assert.equal((await postNotify({ conversation_key: 'conv_ok', text: '   ' })).status, 400)
+    assert.equal((await postNotify({ conversation_key: 'conv_revoked', text: 'nope' })).status, 403)
 
     // 2. Spawn real stdio MCP bridge (`scripts/mcp-bridge.mjs`) pointing at runtimeFilePath.
     const scriptPath = resolve('scripts/mcp-bridge.mjs')
@@ -149,7 +168,7 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
       child.stdin.write(`${JSON.stringify(msg)}\n`)
     }
 
-    const donePromise = waitForCount(4)
+    const donePromise = waitForCount(5)
     sendRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
     sendRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
     sendRpc({
@@ -170,17 +189,33 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
         arguments: { request_id: 'req_mcp_1', answer: '全部通过！' }
       }
     })
+    sendRpc({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'lark_bridge_notify',
+        arguments: { conversation_key: 'conv_abc', text: '异步结果：全部通过' }
+      }
+    })
 
     await donePromise
     child.stdin.end()
     child.kill('SIGTERM')
 
-    assert.equal(responses.length, 4)
+    assert.equal(responses.length, 5)
     const toolsList = responses[1].result as { tools: Array<{ name: string }> }
     assert.deepEqual(
       toolsList.tools.map((t) => t.name),
-      ['lark_bridge_report_progress', 'lark_bridge_complete', 'lark_bridge_fail']
+      ['lark_bridge_report_progress', 'lark_bridge_complete', 'lark_bridge_fail', 'lark_bridge_notify']
     )
+    const notifyResult = responses.find((r) => r.id === 5)?.result as {
+      isError: boolean
+      content: Array<{ text: string }>
+    }
+    assert.equal(notifyResult.isError, false)
+    assert.match(notifyResult.content[0].text, /new_message/)
+    assert.deepEqual(receivedNotifies, [{ conversationKey: 'conv_abc', text: '异步结果：全部通过' }])
     assert.deepEqual(receivedProgress, [
       { requestId: 'req_mcp_1', stage: 'Build', text: '正在编译校验' }
     ])
@@ -312,6 +347,9 @@ test('LocalCallbackServer owner-checked stop preserves newer instance runtime.js
       },
       async onFail() {
         return { ok: true }
+      },
+      async onNotify() {
+        return { ok: true }
       }
     }
   })
@@ -328,6 +366,9 @@ test('LocalCallbackServer owner-checked stop preserves newer instance runtime.js
         return { ok: true }
       },
       async onFail() {
+        return { ok: true }
+      },
+      async onNotify() {
         return { ok: true }
       }
     }

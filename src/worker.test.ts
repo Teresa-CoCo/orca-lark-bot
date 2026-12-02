@@ -4,6 +4,7 @@ import type { LarkIncomingMessage } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
 import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
+import { maskFeishuId } from './types'
 
 function makeMessage(overrides: Partial<LarkIncomingMessage> = {}): LarkIncomingMessage {
   return {
@@ -358,7 +359,7 @@ test('dedupes duplicate message_id, blocks non-owner DM and repeated owner /pair
   await worker2.deactivate()
 })
 
-test('updates Feishu card to timeout state when Bot never calls back and rejects stale late callbacks', async () => {
+test('updates Feishu card to timeout state when Bot never calls back and posts a late complete as a new message once', async () => {
   let fakeNow = 1_795_668_000_000
   const transport = new MockLarkTransport()
   const { dispatcher, dispatched } = makeMockDispatcher()
@@ -418,15 +419,39 @@ test('updates Feishu card to timeout state when Bot never calls back and rejects
   // Desktop notification surfaced to user.
   assert.ok(worker.host.callsOf('notifications.show').length >= 1)
 
-  // Stale callback arriving after timeout is cleanly rejected as already_settled.
+  // A complete arriving after the timeout is NOT dropped: it is posted to the original
+  // conversation as a new message and the Bot is told so.
   const controller = getActiveBridgeController()
   assert.ok(controller)
+  const repliesBeforeLate = transport.cardReplies.length
   const late = await controller.engine.handleBotComplete({
     requestId: reqId,
     answer: '迟到的回复'
   })
-  assert.equal(late.ok, false)
-  assert.equal(late.code, 'already_settled')
+  assert.equal(late.ok, true)
+  assert.equal(late.delivery, 'new_message')
+  assert.match(late.message ?? '', /new message/)
+  assert.equal(transport.cardReplies.length, repliesBeforeLate + 1)
+  const lateReply = transport.cardReplies.at(-1)!
+  assert.equal(lateReply.targetMessageId, 'om_slow_msg', 'late answer quotes the original Feishu message')
+  assert.notEqual(lateReply.replyMessageId, initialCardId)
+  assert.match(cardText(lateReply.card), /迟到的回复/)
+  assert.match(cardText(lateReply.card), /已等待超时/)
+  const lateRecord = controller.store.getRequest(reqId)
+  assert.equal(lateRecord?.status, 'posted')
+  assert.equal(lateRecord?.outcome, 'completed')
+  assert.equal(lateRecord?.deliveredLate, true)
+  assert.equal(lateRecord?.errorMessage, undefined)
+  assert.equal(
+    (await worker.request('bridge.getSnapshot')).recentRequests.find((r) => r.requestId === reqId)?.deliveredLate,
+    true
+  )
+
+  // Delivered exactly once: a repeated late callback is rejected as already settled.
+  const lateAgain = await controller.engine.handleBotComplete({ requestId: reqId, answer: '再发一次' })
+  assert.equal(lateAgain.ok, false)
+  assert.equal(lateAgain.code, 'already_settled')
+  assert.equal(transport.cardReplies.length, repliesBeforeLate + 1)
 
   // Verify reply_in_thread fallback behavior when thread creation is rejected.
   transport.failThreadReplyForMessageIds.add('om_fallback_msg')
@@ -445,6 +470,248 @@ test('updates Feishu card to timeout state when Bot never calls back and rejects
   assert.equal(fbReply.replyInThread, false, 'falls back to quoted reply when thread creation rejected')
 
   assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('lark_bridge_notify pushes by opaque conversation_key to Owner DM and allowlisted group, survives restart, and rejects unknown or revoked targets', async () => {
+  let fakeNow = 1_795_670_000_000
+  let transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+  const { dispatcher, dispatched } = makeMockDispatcher()
+  const overrides = () => ({
+    createTransport: async () => transport,
+    createDispatcher: () => dispatcher,
+    startCallbackServer: false,
+    now: () => fakeNow
+  })
+  setWorkerTestOverrides(overrides())
+
+  const host = mockHost({
+    settings: {
+      appId: 'cli_team_app',
+      domain: 'https://open.feishu.cn',
+      targetBot: 'MyBot',
+      webhookUrl: 'https://orca.local/webhook/mock',
+      allowedChatIds: 'oc_team_group',
+      requestTimeoutSec: 600,
+      autoConnect: true
+    },
+    secrets: { [SECRET_APP_SECRET]: 'sec_test_123' },
+    storage: {
+      'bridge:owner:v1': {
+        ownerOpenId: 'ou_owner_1',
+        ownerDmChatId: 'oc_dm_owner',
+        pairedAt: fakeNow - 10_000
+      }
+    }
+  })
+
+  const worker1 = await mountWorker(main, { host })
+
+  // Owner DM request + allowlisted group request (no thread) wake the Bot.
+  await transport.simulateIncoming(
+    makeMessage({ messageId: 'om_dm_async', senderOpenId: 'ou_owner_1', text: '跑一个很久的任务' })
+  )
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_group_async',
+      chatId: 'oc_team_group',
+      chatType: 'group',
+      senderOpenId: 'ou_owner_1',
+      text: '@MyBot /MyBot 跑全量回归',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'MyBot' }]
+    })
+  )
+  assert.equal(dispatched.length, 2)
+  const dmKey = dispatched[0].payload.conversation_key
+  const groupKey = dispatched[1].payload.conversation_key
+  for (const key of [dmKey, groupKey]) {
+    assert.match(key, /^conv_[0-9a-f]{32}$/, 'conversation_key is opaque')
+    assert.equal(key.includes('oc_'), false, 'conversation_key never exposes chat_id')
+    assert.equal(key.includes('cli_team_app'), false, 'conversation_key never exposes app_id')
+  }
+
+  const ctrl1 = getActiveBridgeController()
+  assert.ok(ctrl1)
+  // Bot acknowledges with complete and ends its turn: the request is now closed.
+  const ack = await ctrl1.engine.handleBotComplete({
+    requestId: dispatched[0].payload.request_id,
+    answer: '已开工，完成后通知你'
+  })
+  assert.equal(ack.ok, true)
+
+  // 1. Later turn: notify the DM by conversation_key -> brand-new chat message in the Owner DM.
+  fakeNow += 15 * 60_000
+  const dmNotify = await ctrl1.engine.handleBotNotify({ conversationKey: dmKey, text: '**回归完成**：全部通过' })
+  assert.equal(dmNotify.ok, true)
+  assert.equal(dmNotify.delivery, 'new_message')
+  assert.match(dmNotify.notify_id ?? '', /^ntf_/)
+  assert.equal(transport.cardSends.length, 1)
+  assert.equal(transport.cardSends[0].chatId, 'oc_dm_owner')
+  assert.match(cardText(transport.cardSends[0].card), /回归完成/)
+  assert.match(cardText(transport.cardSends[0].card), /NOTIFY/)
+  assert.equal(JSON.stringify(dmNotify).includes('oc_dm_owner'), false)
+
+  // 2. Group notify replies in-thread under the original group message.
+  const repliesBeforeGroup = transport.cardReplies.length
+  const groupNotify = await ctrl1.engine.handleBotNotify({ conversationKey: groupKey, text: '群里的异步结果' })
+  assert.equal(groupNotify.ok, true)
+  assert.equal(transport.cardReplies.length, repliesBeforeGroup + 1)
+  const groupReply = transport.cardReplies.at(-1)!
+  assert.equal(groupReply.targetMessageId, 'om_group_async')
+  assert.equal(groupReply.replyInThread, true)
+  assert.match(cardText(groupReply.card), /群里的异步结果/)
+
+  // 3. Unknown conversation_key is rejected explicitly and sends nothing.
+  const sendsBeforeUnknown = transport.cardSends.length
+  const unknown = await ctrl1.engine.handleBotNotify({ conversationKey: 'conv_0000000000000000', text: 'x' })
+  assert.equal(unknown.ok, false)
+  assert.equal(unknown.code, 'not_found')
+  assert.equal(transport.cardSends.length, sendsBeforeUnknown)
+
+  // 4. Notify pushes show up in the panel request flow, tagged as notify and counted separately.
+  const snap = await worker1.request('bridge.getSnapshot')
+  assert.equal(snap.stats.totalRequests, 2)
+  assert.equal(snap.stats.notifications, 2)
+  const notifyEntries = snap.recentRequests.filter((r) => r.kind === 'notify')
+  assert.equal(notifyEntries.length, 2)
+  assert.ok(notifyEntries.every((r) => r.status === 'posted' && r.outcome === 'completed'))
+  assert.ok(notifyEntries.some((r) => /回归完成/.test(r.promptSummary)))
+
+  // A notify id is not a request_id: complete/fail with it are rejected.
+  const misuse = await ctrl1.engine.handleBotComplete({ requestId: dmNotify.notify_id!, answer: 'x' })
+  assert.equal(misuse.code, 'not_found')
+
+  // 5. Worker restart: conversation_key -> chat mapping is restored from storage:own.
+  await worker1.deactivate()
+  transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+  setWorkerTestOverrides(overrides())
+  const worker2 = await mountWorker(main, { host })
+  const ctrl2 = getActiveBridgeController()
+  assert.ok(ctrl2)
+  const afterRestart = await ctrl2.engine.handleBotNotify({ conversationKey: dmKey, text: '重启后的推送' })
+  assert.equal(afterRestart.ok, true)
+  assert.equal(transport.cardSends.at(-1)?.chatId, 'oc_dm_owner')
+  assert.match(cardText(transport.cardSends.at(-1)!.card), /重启后的推送/)
+
+  // 6. Group removed from allowedChatIds -> notify refused, nothing sent, chat_id not echoed.
+  await worker2.request('bridge.updateSettings', { allowedChatIds: '' })
+  const sendsBefore = transport.cardSends.length
+  const repliesBefore = transport.cardReplies.length
+  const delisted = await ctrl2.engine.handleBotNotify({ conversationKey: groupKey, text: '不应送达' })
+  assert.equal(delisted.ok, false)
+  assert.equal(delisted.code, 'forbidden')
+  assert.equal(JSON.stringify(delisted).includes('oc_team_group'), false)
+
+  // 7. Owner pairing revoked -> the old DM conversation can no longer be messaged either.
+  await worker2.request('bridge.revokePairing')
+  const revoked = await ctrl2.engine.handleBotNotify({ conversationKey: dmKey, text: '不应送达' })
+  assert.equal(revoked.ok, false)
+  assert.equal(revoked.code, 'forbidden')
+
+  // 8. ...and it stays refused after a different Feishu user pairs as the new Owner.
+  const { code } = await worker2.request('bridge.generatePairingCode')
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_repair_new_owner',
+      chatId: 'oc_dm_new_owner',
+      senderOpenId: 'ou_owner_2',
+      text: `/pair ${code}`
+    })
+  )
+  assert.equal((await worker2.request('bridge.getSnapshot')).ownerPairing.ownerOpenId, maskFeishuId('ou_owner_2'))
+  const repaired = await ctrl2.engine.handleBotNotify({ conversationKey: dmKey, text: '不应送达' })
+  assert.equal(repaired.ok, false)
+  assert.equal(repaired.code, 'forbidden')
+  assert.match(repaired.message ?? '', /not the paired Owner/)
+  assert.equal(transport.cardSends.length, sendsBefore)
+  assert.equal(transport.cardReplies.length, repliesBefore)
+  assert.deepEqual(worker2.refusals, [])
+
+  await worker2.deactivate()
+})
+
+test('late fail after timeout falls back to a new chat message when the original is gone, and late results never reach de-listed groups', async () => {
+  let fakeNow = 1_795_671_000_000
+  const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+  const { dispatcher, dispatched } = makeMockDispatcher()
+  setWorkerTestOverrides({
+    createTransport: async () => transport,
+    createDispatcher: () => dispatcher,
+    startCallbackServer: false,
+    now: () => fakeNow
+  })
+
+  const host = mockHost({
+    settings: {
+      appId: 'cli_team_app',
+      domain: 'https://open.feishu.cn',
+      targetBot: 'MyBot',
+      webhookUrl: 'https://orca.local/webhook/mock',
+      allowedChatIds: 'oc_team_group',
+      requestTimeoutSec: 30,
+      autoConnect: true
+    },
+    secrets: { [SECRET_APP_SECRET]: 'sec_test_123' },
+    storage: {
+      'bridge:owner:v1': {
+        ownerOpenId: 'ou_owner_1',
+        ownerDmChatId: 'oc_dm_owner',
+        pairedAt: fakeNow - 10_000
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  await transport.simulateIncoming(
+    makeMessage({ messageId: 'om_dm_late', senderOpenId: 'ou_owner_1', text: '编译一下' })
+  )
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_group_late',
+      chatId: 'oc_team_group',
+      chatType: 'group',
+      senderOpenId: 'ou_owner_1',
+      text: '@MyBot /MyBot 编译一下群里的',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'MyBot' }]
+    })
+  )
+  assert.equal(dispatched.length, 2)
+  const dmReqId = dispatched[0].payload.request_id
+  const groupReqId = dispatched[1].payload.request_id
+
+  fakeNow += 31_000
+  const { timedOutIds } = await worker.request('bridge.sweepTimeouts')
+  assert.deepEqual([...timedOutIds].sort(), [dmReqId, groupReqId].sort())
+
+  const ctrl = getActiveBridgeController()
+  assert.ok(ctrl)
+
+  // Original DM message was recalled: the late fail is still delivered as a plain chat message.
+  transport.failReplyForMessageIds.add('om_dm_late')
+  const lateFail = await ctrl.engine.handleBotFail({ requestId: dmReqId, error: '编译失败：缺少依赖' })
+  assert.equal(lateFail.ok, true)
+  assert.equal(lateFail.delivery, 'new_message')
+  const sent = transport.cardSends.at(-1)
+  assert.ok(sent)
+  assert.equal(sent.chatId, 'oc_dm_owner')
+  assert.match(cardText(sent.card), /编译失败：缺少依赖/)
+  assert.match(cardText(sent.card), /FAILED/)
+  const dmRecord = ctrl.store.getRequest(dmReqId)
+  assert.equal(dmRecord?.outcome, 'failed')
+  assert.equal(dmRecord?.deliveredLate, true)
+
+  // Group was removed from the allowlist before the late complete arrived: refused, nothing posted.
+  await worker.request('bridge.updateSettings', { allowedChatIds: '' })
+  const repliesBefore = transport.cardReplies.length
+  const sendsBefore = transport.cardSends.length
+  const lateGroup = await ctrl.engine.handleBotComplete({ requestId: groupReqId, answer: '群里结果' })
+  assert.equal(lateGroup.ok, false)
+  assert.equal(lateGroup.code, 'forbidden')
+  assert.equal(transport.cardReplies.length, repliesBefore)
+  assert.equal(transport.cardSends.length, sendsBefore)
+  assert.equal(ctrl.store.getRequest(groupReqId)?.outcome, 'timeout')
+  assert.deepEqual(worker.refusals, [])
+
   await worker.deactivate()
 })
 

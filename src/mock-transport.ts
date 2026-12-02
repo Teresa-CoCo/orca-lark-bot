@@ -18,6 +18,13 @@ export interface RecordedCardReply {
   uuid?: string
 }
 
+export interface RecordedCardSend {
+  sentMessageId: string
+  chatId: string
+  card: Record<string, unknown>
+  uuid?: string
+}
+
 export interface RecordedCardPatch {
   messageId: string
   card: Record<string, unknown>
@@ -51,6 +58,7 @@ export interface RecordedReaction {
 export class MockLarkTransport implements LarkTransport {
   readonly kind = 'mock' as const
   readonly cardReplies: RecordedCardReply[] = []
+  readonly cardSends: RecordedCardSend[] = []
   readonly cardPatches: RecordedCardPatch[] = []
   readonly textReplies: RecordedTextReply[] = []
   readonly reactions: RecordedReaction[] = []
@@ -62,6 +70,7 @@ export class MockLarkTransport implements LarkTransport {
   readonly messageLookup = new Map<string, LarkMessageItem[] | Error>()
   /** Receive ids (chat_id / open_id) whose `sendCard` should fail. */
   readonly failSendCardForReceiveIds = new Set<string>()
+  readonly failReplyForMessageIds = new Set<string>()
 
   private onMessage?: LarkMessageHandler
   private onStatus?: LarkStatusHandler
@@ -136,6 +145,9 @@ export class MockLarkTransport implements LarkTransport {
     replyInThread: boolean
     uuid?: string
   }): Promise<LarkReplyResult> {
+    if (this.failReplyForMessageIds.has(params.messageId)) {
+      throw new Error(`Simulated replyCard failure (message recalled) for ${params.messageId}`)
+    }
     const replyMessageId = `om_card_${++this.seq}`
     const shouldFallback =
       params.replyInThread && this.failThreadReplyForMessageIds.has(params.messageId)
@@ -194,6 +206,15 @@ export class MockLarkTransport implements LarkTransport {
     }
     const messageId = `om_dm_${++this.seq}`
     this.sentCards.push({ messageId, target: { ...params.target }, card: structuredClone(params.card), uuid: params.uuid })
+    if (params.target.receiveIdType === 'chat_id') {
+      // chat_id view of the same sends (proactive notify / late-result fallbacks).
+      this.cardSends.push({
+        sentMessageId: messageId,
+        chatId: params.target.receiveId,
+        card: structuredClone(params.card),
+        uuid: params.uuid
+      })
+    }
     return { messageId }
   }
 }

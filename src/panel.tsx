@@ -8,9 +8,12 @@ import {
   Callout,
   Card,
   Code,
+  CodeView,
+  Collapsible,
   EmptyState,
   Heading,
   Input,
+  Link,
   List,
   ListItem,
   plugin,
@@ -19,15 +22,19 @@ import {
   Row,
   Select,
   set,
+  shell,
   Spinner,
   Stack,
   Switch,
   Text,
+  type OrcaNode,
   type PanelContext
 } from 'orca'
+import { buildAutomationCommand, buildMcpToolCommand, buildSetupChecklist } from './setup-guide'
 import {
   isGroupReplyMode,
   validateRequestTimeoutSec,
+  type AppRegistrationSnapshot,
   type BridgeSnapshot,
   type ConnectionState,
   type RequestSummary
@@ -45,6 +52,9 @@ const appIdDraftAtom = atom('appIdDraft', '')
 const webhookDraftAtom = atom('webhookDraft', '')
 const targetBotDraftAtom = atom('targetBotDraft', '')
 const timeoutDraftAtom = atom('timeoutDraft', '')
+const wizardWebhookDraftAtom = atom('wizardWebhookDraft', '')
+/** `finishedAt` of the one-click result the user dismissed, so its callout stays hidden. */
+const registrationDismissedAtom = atom<number | null>(null)
 
 function syncDraftsFromSnapshot(snap: BridgeSnapshot): void {
   if (!read(appIdDraftAtom) && snap.appId) {
@@ -155,6 +165,56 @@ async function handleGroupSetting(patch: SettingsPatch, okText: string): Promise
   })
 }
 
+function mergeRegistration(registration: AppRegistrationSnapshot): void {
+  const snap = read(snapshotAtom)
+  if (snap) set(snapshotAtom, { ...snap, registration })
+}
+
+async function handleStartRegistration(replaceExisting: boolean): Promise<void> {
+  await runAction('startRegistration', async () => {
+    const registration = await plugin.request('bridge.startAppRegistration', { replaceExisting })
+    mergeRegistration(registration)
+  })
+}
+
+async function handleCancelRegistration(): Promise<void> {
+  await runAction('cancelRegistration', async () => {
+    mergeRegistration(await plugin.request('bridge.cancelAppRegistration'))
+  })
+}
+
+function handleDismissRegistration(finishedAt: number | undefined): void {
+  set(registrationDismissedAtom, finishedAt ?? null)
+}
+
+async function handleOpenExternal(url: string): Promise<void> {
+  try {
+    const res = await shell.openExternal(url)
+    if (!res.opened) {
+      set(noticeAtom, { tone: 'warning', text: '没有打开浏览器，请复制下方链接手动打开。' })
+    }
+  } catch (err) {
+    set(noticeAtom, {
+      tone: 'warning',
+      text: `无法打开浏览器（${err instanceof Error ? err.message : String(err)}），请复制下方链接手动打开。`
+    })
+  }
+}
+
+async function handleSaveWizardWebhook(): Promise<void> {
+  const webhookUrl = read(wizardWebhookDraftAtom).trim()
+  if (!/^https?:\/\/\S+$/i.test(webhookUrl)) {
+    set(noticeAtom, { tone: 'warning', text: '请粘贴 Orca 自动化卡片上 Copy URL 得到的 https:// 地址。' })
+    return
+  }
+  await runAction('saveWebhook', async () => {
+    const snap = await plugin.request('bridge.updateSettings', { webhookUrl })
+    set(snapshotAtom, snap)
+    set(wizardWebhookDraftAtom, '')
+    set(noticeAtom, { tone: 'success', text: 'Webhook URL 已保存到插件设置（面板只显示脱敏预览）。' })
+  })
+}
+
 async function handleGeneratePairingCode(): Promise<void> {
   await runAction('generateCode', async () => {
     const res = await plugin.request('bridge.generatePairingCode')
@@ -235,6 +295,9 @@ function requestTone(
 }
 
 function requestLabel(req: RequestSummary): string {
+  if (req.kind === 'notify') {
+    return req.outcome === 'failed' ? 'Failed' : 'Sent'
+  }
   if (req.status === 'posted' && req.outcome) {
     return req.outcome === 'completed'
       ? 'Completed'
@@ -243,6 +306,240 @@ function requestLabel(req: RequestSummary): string {
         : 'Failed'
   }
   return req.status
+}
+
+const MINIMAL_SCOPE_SUMMARY =
+  'im:message、im:message:send_as_bot、im:message.p2p_msg:readonly、im:message.group_at_msg:readonly、im:message.reactions:write_only'
+
+function registrationResultVisible(reg: AppRegistrationSnapshot): boolean {
+  return (
+    (reg.state === 'succeeded' || reg.state === 'failed' || reg.state === 'cancelled') &&
+    (reg.finishedAt ?? null) !== read(registrationDismissedAtom)
+  )
+}
+
+function renderRegistrationResult(reg: AppRegistrationSnapshot, configured: boolean, busy: string | null): OrcaNode {
+  if (reg.state === 'succeeded') {
+    return (
+      <Callout tone="success" icon="check" title="飞书机器人已创建">
+        <Stack gap="xs">
+          <Text size="sm">
+            App ID <Code>{reg.appId ?? ''}</Code>（{reg.brand === 'lark' ? 'Lark' : '飞书'}）已写入插件设置，App Secret
+            已存入 Orca secrets:own，正在自动连接长连接。
+          </Text>
+          <Text size="sm">
+            {reg.ownerPrebound
+              ? '已记下创建者的飞书账号：你第一次私聊机器人时，只有账号核对一致才会自动认主，其他账号不会被认主。'
+              : '没有拿到创建者账号，请用下方「生成配对码」，在私聊中发送 /pair <配对码> 认主。'}
+          </Text>
+          <Text size="xs" muted>
+            如果机器人收不到消息：在开发者后台确认「事件与回调」的订阅方式是「长连接」且已添加 im.message.receive_v1，或打开
+            {reg.followUpUrl ? <Link href={reg.followUpUrl}>补配置链接</Link> : '补配置链接'}
+            一次补齐权限和事件；部分企业还需要管理员审核发布。
+            {reg.consoleUrl ? <Link href={reg.consoleUrl}>打开开发者后台</Link> : null}
+          </Text>
+          <Row gap="xs">
+            <Button size="sm" variant="outline" onPress={() => handleDismissRegistration(reg.finishedAt)}>
+              知道了
+            </Button>
+          </Row>
+        </Stack>
+      </Callout>
+    )
+  }
+  return (
+    <Callout
+      tone={reg.state === 'cancelled' ? 'neutral' : 'danger'}
+      icon={reg.state === 'cancelled' ? 'info' : 'error'}
+      title={reg.state === 'cancelled' ? '已取消一键创建' : '一键创建没有完成'}
+    >
+      <Stack gap="xs">
+        <Text size="sm">{reg.error ?? '一键创建没有完成。'}</Text>
+        {reg.consoleUrl ? (
+          <Text size="xs" muted>
+            <Link href={reg.consoleUrl}>打开开发者后台</Link>
+          </Text>
+        ) : null}
+        <Row gap="xs">
+          <Button
+            size="sm"
+            disabled={busy !== null}
+            onPress={() => void handleStartRegistration(configured)}
+          >
+            重新一键创建
+          </Button>
+          <Button size="sm" variant="outline" onPress={() => handleDismissRegistration(reg.finishedAt)}>
+            知道了
+          </Button>
+        </Row>
+      </Stack>
+    </Callout>
+  )
+}
+
+function renderOneClickCard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
+  const reg = snap.registration
+  const configured = Boolean(snap.appId && snap.hasAppSecret)
+  const waiting = reg.state === 'waiting' && Boolean(reg.verificationUrl)
+  return (
+    <Card
+      title="一键创建飞书机器人"
+      description="在飞书里确认一次：自动建应用、开机器人、只申请必需权限、订阅收消息事件，凭证自动写入并连接"
+    >
+      <Stack gap="sm">
+        {waiting && reg.verificationUrl ? (
+          <Callout tone="accent" icon="bot" title="等待在飞书中确认">
+            <Stack gap="xs">
+              <Text size="sm">
+                在浏览器（已登录飞书）或飞书里打开确认页，核对应用名称和权限后点创建：
+              </Text>
+              <Row gap="xs" wrap>
+                <Button size="sm" icon="open-external" onPress={() => void handleOpenExternal(reg.verificationUrl!)}>
+                  在浏览器打开
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy !== null}
+                  onPress={() => void handleCancelRegistration()}
+                >
+                  取消
+                </Button>
+              </Row>
+              <CodeView code={reg.verificationUrl} label="飞书确认链接" wrap />
+              {reg.expiresAt ? (
+                <Text size="xs" muted>
+                  链接 <RelativeTime at={reg.expiresAt} /> 失效，只能用一次；确认后这里会自动更新。
+                </Text>
+              ) : null}
+              <Spinner label="等待飞书确认" labelHidden />
+            </Stack>
+          </Callout>
+        ) : null}
+        {registrationResultVisible(reg) ? renderRegistrationResult(reg, configured, busy) : null}
+        {!waiting ? (
+          <Stack gap="xs">
+            <Text size="xs" muted>
+              只申请插件用到的权限：{MINIMAL_SCOPE_SUMMARY}；事件 im.message.receive_v1（长连接接收）。需要你在飞书里确认一次，企业可能还要管理员审核。
+            </Text>
+            {configured ? (
+              <Stack gap="xs">
+                <Text size="xs" muted>
+                  当前已配置 App ID <Code>{snap.appId}</Code>。改用一键新建的应用会替换当前 App ID / Secret，并重置 Owner 认主。
+                </Text>
+                <Row gap="xs">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    tone="warning"
+                    disabled={busy !== null}
+                    onPress={() => void handleStartRegistration(true)}
+                  >
+                    一键新建并替换当前应用
+                  </Button>
+                </Row>
+              </Stack>
+            ) : (
+              <Row gap="xs">
+                <Button
+                  size="sm"
+                  variant="solid"
+                  icon="rocket"
+                  disabled={busy !== null}
+                  onPress={() => void handleStartRegistration(false)}
+                >
+                  一键创建飞书机器人
+                </Button>
+              </Row>
+            )}
+          </Stack>
+        ) : null}
+      </Stack>
+    </Card>
+  )
+}
+
+function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
+  const steps = buildSetupChecklist(snap)
+  const remaining = steps.filter((step) => !step.done).length
+  const mcpDone = steps.some((step) => step.id === 'mcp' && step.done)
+  const webhookDone = snap.webhookConfigured
+  const setupInfo = snap.setup
+  return (
+    <Card
+      title="接入向导"
+      description={remaining === 0 ? '全部完成，可以在飞书里聊了' : `还差 ${remaining} 项：插件做不了的两步给出了现成命令`}
+    >
+      <Stack gap="sm">
+        <List label="接入检查清单">
+          {steps.map((step) => (
+            <ListItem
+              key={step.id}
+              icon={step.done ? 'check' : 'warning'}
+              title={step.label}
+              description={step.hint}
+            >
+              <Badge tone={step.done ? 'success' : 'warning'}>{step.done ? '完成' : '待完成'}</Badge>
+            </ListItem>
+          ))}
+        </List>
+        <Collapsible title="第 2 步：给 Bot 挂回传工具（一次性）" defaultOpen={!mcpDone}>
+          <Stack gap="xs">
+            <Text size="xs" muted>
+              在终端执行（插件目录和 Bot 名已填好）：
+            </Text>
+            <CodeView
+              code={buildMcpToolCommand(setupInfo.mcpBridgePath, snap.targetBot)}
+              language="bash"
+              label="挂载 MCP 工具命令"
+              wrap
+            />
+            {setupInfo.pluginDir ? (
+              <Text size="xs" muted>
+                插件目录：<Code>{setupInfo.pluginDir}</Code>
+              </Text>
+            ) : (
+              <Callout tone="warning" icon="warning" title="没能确认插件安装目录">
+                <Text size="xs">
+                  命令里用了占位符 &lt;PLUGIN_DIR&gt;，请换成插件的安装目录（里面有 scripts/mcp-bridge.mjs 和 orca-plugin.json）。
+                </Text>
+              </Callout>
+            )}
+            <Text size="xs" muted>
+              执行后，Bot 下次运行时 MCP 工具会自动上报，清单里的「MCP 工具」会变成完成。
+            </Text>
+          </Stack>
+        </Collapsible>
+        <Collapsible title="第 3 步：创建 webhook 自动化并粘贴 URL（一次性）" defaultOpen={!webhookDone}>
+          <Stack gap="xs">
+            <Text size="xs" muted>
+              在终端执行，给 {snap.targetBot} 建一条 webhook.call 自动化：
+            </Text>
+            <CodeView code={buildAutomationCommand(snap.targetBot)} language="bash" label="创建自动化命令" wrap />
+            <Text size="xs" muted>
+              然后在 Orca 里打开这条自动化的卡片，点 Copy URL，粘贴到这里。Orca 没有命令能打印这个 URL，只能手动复制。
+            </Text>
+            <Input
+              label="粘贴 Webhook URL"
+              type="password"
+              placeholder={webhookDone ? `已配置（${snap.webhookUrlPreview}），粘贴新地址可替换` : 'https://…'}
+              value={read(wizardWebhookDraftAtom)}
+              onChange={(val) => set(wizardWebhookDraftAtom, val)}
+              onSubmit={() => void handleSaveWizardWebhook()}
+            />
+            <Row gap="xs">
+              <Button size="sm" variant="outline" disabled={busy !== null} onPress={() => void handleSaveWizardWebhook()}>
+                保存 Webhook URL
+              </Button>
+            </Row>
+          </Stack>
+        </Collapsible>
+        <Text size="xs" muted>
+          最后私聊机器人发一句话：一键创建者核对一致会自动认主；否则在「Owner 认主配对」里生成配对码并发送 /pair。
+        </Text>
+      </Stack>
+    </Card>
+  )
 }
 
 export function setup(ctx: PanelContext): void {
@@ -290,6 +587,11 @@ export default function LarkBotPanel() {
   const conn = snap.connection
   const owner = snap.ownerPairing
   const pendingCode = owner.pendingCode
+  const expectedOwner = !owner.ownerOpenId ? owner.expectedOwnerOpenId : undefined
+  const configured = Boolean(snap.appId && snap.hasAppSecret)
+  // Keep one-click creation on top while setting up or while it has something to show.
+  const oneClickOnTop =
+    !configured || snap.registration.state === 'waiting' || registrationResultVisible(snap.registration)
 
   return (
     <Stack gap="md">
@@ -303,6 +605,10 @@ export default function LarkBotPanel() {
           <Text size="sm">{notice.text}</Text>
         </Callout>
       ) : null}
+
+      {oneClickOnTop ? renderOneClickCard(snap, busy) : null}
+
+      {renderSetupWizard(snap, busy)}
 
       <Card title="连接与目标 Bot" description="飞书官方长连接（免公网域名）+ /<BotName> 多 Bot 路径路由">
         <Stack gap="sm">
@@ -427,10 +733,22 @@ export default function LarkBotPanel() {
             <Text size="sm" muted>
               Owner 绑定状态
             </Text>
-            <Badge tone={owner.ownerOpenId ? 'success' : 'warning'}>
-              {owner.ownerOpenId ? 'Paired' : 'Unpaired'}
+            <Badge tone={owner.ownerOpenId ? 'success' : expectedOwner ? 'accent' : 'warning'}>
+              {owner.ownerOpenId ? 'Paired' : expectedOwner ? 'Awaiting First DM' : 'Unpaired'}
             </Badge>
           </Row>
+          {expectedOwner ? (
+            <Text size="xs" muted>
+              一键创建者 open_id：<Code>{expectedOwner}</Code>。只有该账号第一次私聊机器人时才会自动认主，此前不算已认主。
+            </Text>
+          ) : null}
+          {expectedOwner && owner.expectedOwnerMismatchAt ? (
+            <Callout tone="warning" icon="warning" title="私聊账号与一键创建者不一致">
+              <Text size="xs">
+                <RelativeTime at={owner.expectedOwnerMismatchAt} /> 有其他飞书账号私聊了机器人，已保持未认主。如需绑定该账号，请点「生成配对码」，再在私聊里发送 /pair 配对码。
+              </Text>
+            </Callout>
+          ) : null}
           {owner.ownerOpenId ? (
             <Stack gap="xs">
               <Text size="xs" muted>
@@ -470,7 +788,7 @@ export default function LarkBotPanel() {
               size="sm"
               variant="outline"
               tone="danger"
-              disabled={busy !== null || (!owner.ownerOpenId && !pendingCode)}
+              disabled={busy !== null || (!owner.ownerOpenId && !pendingCode && !expectedOwner)}
               onPress={() => void handleRevokePairing()}
             >
               核销配对
@@ -561,15 +879,17 @@ export default function LarkBotPanel() {
         </Stack>
       </Card>
 
+      {!oneClickOnTop ? renderOneClickCard(snap, busy) : null}
+
       <Card
         title="最近飞书请求"
-        description={`共 ${snap.stats.totalRequests} 条 · 进行中 ${snap.stats.inFlight} · 已去重消息 ${snap.stats.dedupedMessages} 条`}
+        description={`共 ${snap.stats.totalRequests} 条 · 进行中 ${snap.stats.inFlight} · 主动推送 ${snap.stats.notifications} 条 · 已去重消息 ${snap.stats.dedupedMessages} 条`}
       >
         {snap.recentRequests.length === 0 ? (
           <EmptyState
             icon="activity"
             title="暂无飞书请求"
-            description="完成配对并连上飞书长连接后，来自私聊或白名单群的请求会显示在这里。"
+            description="完成配对并连上飞书长连接后，来自私聊或白名单群的请求（以及 Bot 通过 lark_bridge_notify 主动推送的消息）会显示在这里。"
           />
         ) : (
           <List label="Recent Feishu requests">
@@ -583,6 +903,8 @@ export default function LarkBotPanel() {
                 <Row gap="xs" align="center" justify="between">
                   <Row gap="xs" align="center" wrap>
                     <Badge tone={requestTone(req)}>{requestLabel(req)}</Badge>
+                    {req.kind === 'notify' ? <Badge tone="accent">Notify</Badge> : null}
+                    {req.deliveredLate ? <Badge tone="warning">Late</Badge> : null}
                     <Badge tone="accent">{req.targetBot}</Badge>
                     <Badge tone="neutral">
                       {req.chatType === 'p2p' ? 'DM' : req.repliedToOwnerDm ? 'Group → DM' : 'Group'}

@@ -1,7 +1,13 @@
-import { randomInt } from 'node:crypto'
+import { createHash, randomInt } from 'node:crypto'
 import type { LarkIncomingMessage } from './lark/types'
 import { findBotRouteByName } from './routes'
-import type { BotRouteEntry, FeishuChatType, OwnerPairingState, PendingPairingCode } from './types'
+import type {
+  BotRouteEntry,
+  ConversationBinding,
+  FeishuChatType,
+  OwnerPairingState,
+  PendingPairingCode
+} from './types'
 
 export const PAIRING_TTL_MS = 10 * 60 * 1000
 export const PAIRING_MAX_ATTEMPTS = 5
@@ -73,6 +79,16 @@ export function extractBotRouteCommand(
   return { matched: true, route, prompt: match[2].trim() }
 }
 
+/** `<domain>|<appId>` prefix shared by every conversation of the currently configured Feishu app. */
+export function buildAppScope(domain: string, appId: string): string {
+  return `${domain.replace(/\/+$/, '')}|${appId || 'local-app'}`
+}
+
+/**
+ * Derives the per-conversation binding scope and the opaque `conversation_key` handed to the Bot.
+ * The key is a stable SHA-256 digest of `<app scope>|<bot>|<chat_id>|<thread/root>` so it survives
+ * restarts while never exposing `chat_id` or `app_id` to the Bot, its automations, or logs.
+ */
 export function buildConversationKey(params: {
   domain: string
   appId: string
@@ -84,7 +100,7 @@ export function buildConversationKey(params: {
   messageId: string
 }): { tenantAppScope: string; threadOrRootId: string; conversationKey: string } {
   const botScope = params.targetBot?.trim()
-  const baseScope = `${params.domain.replace(/\/+$/, '')}|${params.appId || 'local-app'}`
+  const baseScope = buildAppScope(params.domain, params.appId)
   const tenantAppScope = botScope ? `${baseScope}|${botScope.toLowerCase()}` : baseScope
   const threadOrRootId = params.threadId
     ? `thread:${params.threadId}`
@@ -93,11 +109,62 @@ export function buildConversationKey(params: {
       : params.chatType === 'p2p'
         ? `dm:${params.chatId}`
         : `msg:${params.messageId}`
+  const digest = createHash('sha256')
+    .update(`${tenantAppScope}|${params.chatId}|${threadOrRootId}`)
+    .digest('hex')
+    .slice(0, 32)
   return {
     tenantAppScope,
     threadOrRootId,
-    conversationKey: `${tenantAppScope}|${params.chatId}|${threadOrRootId}`
+    conversationKey: `conv_${digest}`
   }
+}
+
+export type NotifyTargetDecision =
+  | { allowed: true }
+  | { allowed: false; reason: 'owner_unpaired' | 'not_owner_dm' | 'group_not_allowed' | 'app_changed'; message: string }
+
+/**
+ * Re-checks, at send time, that a persisted conversation may still receive Bot-initiated messages
+ * (`lark_bridge_notify` and late complete/fail): only the paired Owner's DM, or a group that is still
+ * in `allowedChatIds`, under the currently configured Feishu app. Messages never echo `chat_id`.
+ */
+export function evaluateNotifyTarget(
+  target: Pick<ConversationBinding, 'chatId' | 'chatType' | 'tenantAppScope'>,
+  ctx: { ownerState: OwnerPairingState; allowedChatIds: readonly string[]; appScope: string }
+): NotifyTargetDecision {
+  if (!ctx.ownerState.ownerOpenId) {
+    return {
+      allowed: false,
+      reason: 'owner_unpaired',
+      message: 'No Owner is paired with this bridge; proactive messages are disabled until pairing is completed.'
+    }
+  }
+  if (target.tenantAppScope !== ctx.appScope && !target.tenantAppScope.startsWith(`${ctx.appScope}|`)) {
+    return {
+      allowed: false,
+      reason: 'app_changed',
+      message: 'This conversation belongs to a previously configured Feishu app and can no longer be messaged.'
+    }
+  }
+  if (target.chatType === 'p2p') {
+    if (!ctx.ownerState.ownerDmChatId || target.chatId !== ctx.ownerState.ownerDmChatId) {
+      return {
+        allowed: false,
+        reason: 'not_owner_dm',
+        message: 'This direct-message conversation is not the paired Owner\'s DM (the Owner may have been re-paired or revoked).'
+      }
+    }
+    return { allowed: true }
+  }
+  if (!ctx.allowedChatIds.includes(target.chatId)) {
+    return {
+      allowed: false,
+      reason: 'group_not_allowed',
+      message: 'This group conversation is no longer in the allowedChatIds allowlist.'
+    }
+  }
+  return { allowed: true }
 }
 
 export type GuardDecision =
@@ -112,6 +179,8 @@ export type GuardDecision =
       action: 'pair_success'
       nextOwnerState: OwnerPairingState
       replyText: string
+      /** `code`: a valid `/pair` code; `prebound`: sender matched the one-click creator's open_id. */
+      via: 'code' | 'prebound'
     }
   | {
       action: 'reply_only'
@@ -139,6 +208,8 @@ export interface GuardContext {
   botOpenId?: string
   /** Lets the paired Owner trigger `/<BotName>` in allowed groups without @bot (opt-in). */
   allowGroupPrefixWithoutMention?: boolean
+  /** Currently configured Feishu App ID; a pre-bound expected Owner only counts for this app. */
+  appId?: string
   now: number
 }
 
@@ -187,6 +258,7 @@ function evaluatePairingVerification(
   if (attempt === pending.code) {
     return {
       action: 'pair_success',
+      via: 'code',
       nextOwnerState: {
         ownerOpenId: msg.senderOpenId,
         ownerDmChatId: msg.chatId,
@@ -217,6 +289,38 @@ function evaluatePairingVerification(
 }
 
 /**
+ * DM while no Owner is paired. A one-click creator's open_id (`expectedOwnerOpenId`) is only a
+ * hint: it becomes the Owner solely when this DM's authenticated sender is exactly that open_id
+ * under the same configured app. Anyone else gets the normal `/pair` flow (and the mismatch is
+ * recorded so the panel can tell the user to pair with a code); nobody is paired implicitly.
+ */
+function evaluateUnpairedDm(msg: LarkIncomingMessage, ctx: GuardContext): GuardDecision {
+  const { ownerState, now, defaultRoute } = ctx
+  const expected = ownerState.expectedOwnerOpenId
+  const sameApp = Boolean(expected && ctx.appId && ownerState.expectedOwnerAppId === ctx.appId)
+  if (sameApp && msg.senderOpenId === expected) {
+    return {
+      action: 'pair_success',
+      via: 'prebound',
+      nextOwnerState: {
+        ownerOpenId: msg.senderOpenId,
+        ownerDmChatId: msg.chatId,
+        pairedAt: now
+      },
+      replyText: `已自动完成 Owner 认主：你就是一键创建这个飞书机器人的账号。请重新发送你的需求，或在白名单群内 \`@机器人 /${defaultRoute.name} <需求>\` 触发。`
+    }
+  }
+  const decision = evaluatePairingVerification(msg, ownerState, now, defaultRoute.name)
+  if (sameApp && decision.action === 'reply_only') {
+    return {
+      ...decision,
+      nextOwnerState: { ...(decision.nextOwnerState ?? ownerState), expectedOwnerMismatchAt: now }
+    }
+  }
+  return decision
+}
+
+/**
  * Evaluates access control, 6-digit DM owner pairing, already-paired `/pair` interception,
  * DM direct passthrough + `/<BotName>` multi-bot routing, and opt-in group allowlist
  * (`@bot /<BotName> ...`, or Owner-only `/<BotName> ...` when `allowGroupPrefixWithoutMention`) rules.
@@ -235,7 +339,7 @@ export function evaluateIncomingMessage(
   if (msg.chatType === 'p2p') {
     // Unpaired state: only accept 6-digit pairing code in DM; never wake Bot.
     if (!ownerState.ownerOpenId) {
-      return evaluatePairingVerification(msg, ownerState, now, defaultRoute.name)
+      return evaluateUnpairedDm(msg, ctx)
     }
 
     // Already paired: non-owner DM either validates an active pairing code (if generated) or is rejected.

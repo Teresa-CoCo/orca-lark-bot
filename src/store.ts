@@ -15,7 +15,9 @@ export const STORAGE_KEYS = {
   dedupe: 'bridge:dedupe:v1',
   bindings: 'bridge:bindings:v1',
   requests: 'bridge:requests:v1',
-  owner: 'bridge:owner:v1'
+  owner: 'bridge:owner:v1',
+  /** Setup wizard facts that survive restarts (MCP bridge last seen). */
+  setup: 'bridge:setup:v1'
 } as const
 
 const MAX_DEDUPE_ENTRIES = 1000
@@ -256,8 +258,9 @@ export class BridgeStore {
       const next = new Map(this.requestsMap)
       next.set(record.requestId, structuredClone(record))
       if (next.size > MAX_REQUEST_RECORDS) {
-        // Retention applies only to delivered history: in-flight and undelivered terminal
-        // records are never evicted, otherwise a pending answer could be lost.
+        // Retention applies only to settled history (posted requests and notify pushes): in-flight
+        // and undelivered terminal records are never evicted, otherwise a pending answer could be
+        // lost — even under a burst of proactive notifications.
         const prunable = Array.from(next.values())
           .filter((r) => r.status === 'posted')
           .sort((a, b) => a.createdAt - b.createdAt)
