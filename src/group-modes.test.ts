@@ -448,7 +448,7 @@ test('R3-P1-2: SDK publishes connected only at the real handshake (onReady), whi
   assert.equal(controller.store.getRequest('req_b')?.status, 'posted')
 })
 
-test('sync: owner-dm late results and lark_bridge_notify stay in the Owner DM; a late result clears a pending timeout delivery', async () => {
+test('sync: owner-dm late results stay in the Owner DM and clear a pending timeout delivery; lark_bridge_notify still posts to the group thread', async () => {
   const { worker, transport, dispatched, controller, advance } = await setup({ settings: { groupReplyMode: 'owner-dm' } })
   await transport.simulateIncoming(msg({ messageId: 'om_late', text: '@_user_1 /Rotta 慢任务', mentions: BOT_MENTION }))
   const { request_id: reqId, conversation_key: convKey } = dispatched[0].payload
@@ -483,22 +483,28 @@ test('sync: owner-dm late results and lark_bridge_notify stay in the Owner DM; a
   assert.equal((await controller.engine.handleBotComplete({ requestId: reqId, answer: 'AGAIN' })).code, 'already_settled')
   assert.deepEqual(await controller.engine.flushPendingDeliveries(), [])
 
-  // Proactive notify on the group conversation goes to the Owner DM in owner-dm mode.
-  const cardsBefore = transport.sentCards.length
-  const pushed = await controller.engine.handleBotNotify({ conversationKey: convKey, text: 'NOTIFY_PRIVATE' })
+  // Proactive notify ignores owner-dm mode: it posts back into the original group thread.
+  const dmCardsBefore = transport.sentCards.length
+  const pushed = await controller.engine.handleBotNotify({ conversationKey: convKey, text: 'NOTIFY_GROUP' })
   assert.equal(pushed.ok, true)
-  assert.equal(transport.sentCards.length, cardsBefore + 1)
-  const notifyCard = transport.sentCards.at(-1)!
-  assert.deepEqual(notifyCard.target, { receiveIdType: 'chat_id', receiveId: 'oc_owner_dm' })
-  assert.match(JSON.stringify(notifyCard.card), /NOTIFY_PRIVATE/)
-  assert.match(JSON.stringify(notifyCard.card), /applink\.feishu\.cn/)
-  assert.equal(transport.cardReplies.length, 0)
-  assert.equal(transport.reactions.length, 0)
+  assert.equal(transport.sentCards.length, dmCardsBefore, 'nothing extra in the Owner DM')
+  const groupReply = transport.cardReplies.at(-1)!
+  assert.equal(groupReply.targetMessageId, 'om_late')
+  assert.equal(groupReply.replyInThread, true)
+  assert.match(JSON.stringify(groupReply.card), /NOTIFY_GROUP/)
+  assert.equal(/applink\.feishu\.cn/.test(JSON.stringify(groupReply.card)), false, 'no jump-back link in the group')
 
-  // Switching back to in-place: the same conversation is notified in the group thread again.
-  await worker.request('bridge.updateSettings', { groupReplyMode: 'in-place' })
-  assert.equal((await controller.engine.handleBotNotify({ conversationKey: convKey, text: 'NOTIFY_GROUP' })).ok, true)
-  assert.equal(transport.cardReplies.at(-1)?.targetMessageId, 'om_late')
-  assert.match(JSON.stringify(transport.cardReplies.at(-1)?.card), /NOTIFY_GROUP/)
+  // Anchor recalled: falls back to a plain message in the same group chat (still not the DM).
+  transport.failReplyForMessageIds.add('om_late')
+  assert.equal((await controller.engine.handleBotNotify({ conversationKey: convKey, text: 'NOTIFY_FALLBACK' })).ok, true)
+  assert.equal(transport.cardSends.at(-1)?.chatId, 'oc_grp')
+  assert.match(JSON.stringify(transport.cardSends.at(-1)?.card), /NOTIFY_FALLBACK/)
+  transport.failReplyForMessageIds.clear()
+
+  // Guards still apply in owner-dm mode: a group removed from the allowlist is refused.
+  await worker.request('bridge.updateSettings', { allowedChatIds: '' })
+  const refused = await controller.engine.handleBotNotify({ conversationKey: convKey, text: 'NOPE' })
+  assert.equal(refused.ok, false)
+  assert.equal(refused.code, 'forbidden')
   assert.deepEqual(worker.refusals, [])
 })

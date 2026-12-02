@@ -762,14 +762,8 @@ export class BridgeEngine {
           'Unknown conversation_key: no Feishu conversation is bound to it. Use the conversation_key from a Feishu webhook payload.'
       }
     }
-    // owner-dm mode keeps groups silent: a group conversation is notified in the Owner's DM instead
-    // (with a jump-back link), never in the group itself.
-    const settings = this.getSettings()
-    const owner = this.store.getOwnerState()
-    const ownerDm: BridgeRequestRecord['ownerDm'] =
-      binding.chatType === 'group' && settings.groupReplyMode === 'owner-dm' && owner.ownerOpenId
-        ? { chatId: owner.ownerDmChatId, openId: owner.ownerOpenId }
-        : undefined
+    // Group conversations are always notified in their original group thread, regardless of
+    // groupReplyMode (owner-dm only governs request cards and late results).
     const decision = this.evaluateNotifyTarget(binding)
     if (!decision.allowed) {
       this.log(`notify rejected (${decision.reason}) for ${binding.targetBot} ${binding.chatType} conversation`)
@@ -786,27 +780,20 @@ export class BridgeEngine {
 
     const notifyId = `ntf_${randomUUID()}`
     const threaded = !binding.threadOrRootId.startsWith('dm:')
-    const card = buildNotifyCard({
-      botName: binding.targetBot,
-      notifyId,
-      text: input.text,
-      source: ownerDm ? { chatId: binding.chatId, domain: settings.domain } : undefined
-    })
+    const card = buildNotifyCard({ botName: binding.targetBot, notifyId, text: input.text })
     let reply: LarkReplyResult | undefined
     let errorMessage: string | undefined
     try {
-      reply = ownerDm
-        ? { ...(await this.sendOwnerDmCard(transport, ownerDm, card, notifyId.slice(0, 50))), repliedInThread: false }
-        : await this.postNewMessage(
-            transport,
-            {
-              chatId: binding.chatId,
-              anchorMessageId: threaded ? binding.lastMessageId : undefined,
-              replyInThread: threaded
-            },
-            card,
-            notifyId
-          )
+      reply = await this.postNewMessage(
+        transport,
+        {
+          chatId: binding.chatId,
+          anchorMessageId: threaded ? binding.lastMessageId : undefined,
+          replyInThread: threaded
+        },
+        card,
+        notifyId
+      )
     } catch (err) {
       errorMessage = errText(err)
     }
@@ -815,7 +802,6 @@ export class BridgeEngine {
     await this.store.saveRequest({
       requestId: notifyId,
       kind: 'notify',
-      ownerDm,
       messageId: binding.lastMessageId,
       chatId: binding.chatId,
       chatType: binding.chatType,
@@ -843,7 +829,7 @@ export class BridgeEngine {
     }
     this.emitSnapshot()
 
-    const where = binding.chatType === 'p2p' ? 'Owner DM' : ownerDm ? 'Owner DM (group, owner-dm mode)' : 'allowlisted group'
+    const where = binding.chatType === 'p2p' ? 'Owner DM' : 'allowlisted group'
     if (errorMessage) {
       this.log(`notify ${notifyId} from ${binding.targetBot} to ${where} failed: ${errorMessage}`)
       return {

@@ -206,8 +206,6 @@ export function buildNotifyCard(params: {
   botName: string
   notifyId: string
   text: string
-  /** Set when a group conversation is notified privately in the Owner DM (owner-dm mode). */
-  source?: { chatId: string; domain: string }
 }): Record<string, unknown> {
   return {
     schema: '2.0',
@@ -229,8 +227,7 @@ export function buildNotifyCard(params: {
         {
           tag: 'markdown',
           content: `<font color="grey">Bot: ${params.botName} · Notify: \`${params.notifyId}\` · Status: NOTIFY</font>`
-        },
-        ...(params.source ? sourceElements(params.source) : [])
+        }
       ]
     }
   }
