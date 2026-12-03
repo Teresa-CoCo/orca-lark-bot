@@ -808,7 +808,7 @@ export class BridgeEngine {
       conversationKey: binding.conversationKey,
       senderOpenId: '',
       senderName: binding.targetBot,
-      rawText: input.text,
+      rawText: '',
       promptText: input.text,
       targetBot: binding.targetBot,
       status: 'posted',
@@ -822,10 +822,14 @@ export class BridgeEngine {
       completedAt: at,
       postedAt: at,
       deadlineAt: at
+    }).catch(() => {
+      this.log(`notify ${notifyId} history write failed`)
     })
     if (!errorMessage) {
       // Keep actively-notified conversations from aging out of the binding LRU.
-      await this.store.upsertBinding({ ...binding, updatedAt: at })
+      await this.store.touchBinding(binding.conversationKey, at).catch(() => {
+        this.log(`notify ${notifyId} binding recency write failed`)
+      })
     }
     this.emitSnapshot()
 

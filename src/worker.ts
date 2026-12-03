@@ -5,6 +5,7 @@
 
 import type { Disposable, JsonValue } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { writeBoundedValue } from './bounded-storage'
 import { LocalCallbackServer, type CallbackHandlers } from './bot/callback-server'
 import { OrcaWebhookDispatcher, type BotDispatcher } from './bot/webhook-dispatcher'
 import { BridgeEngine } from './bridge-engine'
@@ -296,7 +297,7 @@ export class BridgeWorkerController {
     this.mcpLastSeenAt = now
     if (first || now - this.mcpLastPersistedAt >= MCP_SEEN_PERSIST_INTERVAL_MS) {
       this.mcpLastPersistedAt = now
-      void this.orca.storage.set(STORAGE_KEYS.setup, { mcpLastSeenAt: now }).catch(() => undefined)
+      void writeBoundedValue(this.orca.storage, STORAGE_KEYS.setup, { mcpLastSeenAt: now }).catch(() => undefined)
       this.engine.emitSnapshot()
     }
   }

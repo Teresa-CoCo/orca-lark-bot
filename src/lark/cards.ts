@@ -8,6 +8,14 @@ import { truncateRunes } from './message-content'
 export const MAX_CARD_BYTES = 28 * 1024
 /** Display cap for the (user-configurable) bot name on cards. */
 export const MAX_BOT_NAME_RUNES = 64
+export const CARD_TEXT_LIMITS = {
+  prompt: 180,
+  progressEntries: 5,
+  progressStage: 80,
+  progressText: 2000,
+  answer: 12000,
+  error: 2000
+} as const
 const encoder = new TextEncoder()
 
 /** UTF-8 byte length of the JSON-serialized value. */
@@ -141,27 +149,27 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
   let mainText: string
 
   if (params.stage === 'received') {
-    mainText = `**${params.botName}** 已接收请求，正在派发处理…\n> ${truncate(params.promptPreview, 180)}`
+    mainText = `**${params.botName}** 已接收请求，正在派发处理…\n> ${truncate(params.promptPreview, CARD_TEXT_LIMITS.prompt)}`
   } else if (params.stage === 'processing') {
-    const recentSteps = (params.progressHistory ?? []).slice(-5)
+    const recentSteps = (params.progressHistory ?? []).slice(-CARD_TEXT_LIMITS.progressEntries)
     const lines =
       recentSteps.length > 0
         ? recentSteps.map((entry) => {
-            const text = truncate(entry.text, 2000)
-            return entry.stage ? `- **${truncate(entry.stage, 80)}**：${text}` : `- ${text}`
+            const text = truncate(entry.text, CARD_TEXT_LIMITS.progressText)
+            return entry.stage ? `- **${truncate(entry.stage, CARD_TEXT_LIMITS.progressStage)}**：${text}` : `- ${text}`
           })
         : [`- 已交由 **${params.botName}** 推进中，等待阶段汇报…`]
     mainText = `**当前进展**\n${lines.join('\n')}`
   } else if (params.stage === 'completed') {
-    mainText = truncate(params.finalAnswer?.trim() || '（Bot 已完成处理，但未返回正文）', 12000)
+    mainText = truncate(params.finalAnswer?.trim() || '（Bot 已完成处理，但未返回正文）', CARD_TEXT_LIMITS.answer)
   } else if (params.stage === 'timeout') {
     mainText = truncate(
       params.errorMessage?.trim() ||
         `等待 **${params.botName}** 回传结果超时。可在 Orca 中检查对应自动化运行记录，或重新发送消息重试。`,
-      2000
+      CARD_TEXT_LIMITS.error
     )
   } else {
-    mainText = `**执行出错**：${truncate(params.errorMessage?.trim() || '未知错误', 2000)}`
+    mainText = `**执行出错**：${truncate(params.errorMessage?.trim() || '未知错误', CARD_TEXT_LIMITS.error)}`
   }
 
   return fitCard(mainText, (content) => {
@@ -222,7 +230,7 @@ export function buildNotifyCard(params: {
     },
     body: {
       elements: [
-        { tag: 'markdown', content: truncate(params.text, 12000) },
+        { tag: 'markdown', content: truncate(params.text, CARD_TEXT_LIMITS.answer) },
         { tag: 'hr' },
         {
           tag: 'markdown',
