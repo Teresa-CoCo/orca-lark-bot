@@ -460,6 +460,12 @@ test('setup wizard: checklist, ready-to-paste commands with the real plugin path
   assert.match(automation, /--bot MyBot/)
   assert.match(automation, /--on "webhook\.call subject-from=body\.request_id pick=body\.request_id,body\.conversation_key/)
   assert.match(automation, /lark_bridge_notify\(conversation_key/)
+  // Optional per-group automation: fixed Orca chat, merged by conversation_key.
+  const groupAutomation = commands.find((c) => c.includes("--runs-in 'chat:<CHAT_ID>'"))
+  assert.ok(groupAutomation, commands.join('\n---\n'))
+  assert.match(groupAutomation, /--bot MyBot/)
+  assert.match(groupAutomation, /--on "webhook\.call subject-from=body\.conversation_key pick=/)
+  assert.ok(view.find({ text: /合并依据推荐/ }))
 
   // Not a URL: refused in the panel.
   await view.type({ label: '粘贴 Webhook URL' }, 'not-a-url')

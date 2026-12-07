@@ -13,7 +13,14 @@ import { FRAME_METHOD_DATA, marshalPbbp2Frame, unmarshalPbbp2Frame } from './lar
 import type { LarkCardAction, LarkCardActionResponse, LarkIncomingMessage } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
 import { appendAllowedChatId, parseAllowedGroups, routesForChat } from './routes'
-import { AUTOMATION_PROMPT, AUTOMATION_TRIGGER, buildAutomationCommand } from './setup-guide'
+import {
+  AUTOMATION_GROUP_TRIGGER,
+  AUTOMATION_MAX_PICK_PATHS,
+  AUTOMATION_PROMPT,
+  AUTOMATION_TRIGGER,
+  buildAutomationCommand,
+  buildGroupAutomationCommand
+} from './setup-guide'
 import type { OwnerPairingState } from './types'
 import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
@@ -883,17 +890,55 @@ test('item card / ask inputs are validated and bounded', () => {
   })
 })
 
-test('setup guide: the recommended automation picks the new payload fields and its prompt pastes into a shell unchanged', () => {
-  for (const field of ['chat_name', 'thread_bound', 'thread_link', 'source', 'action', 'question_id', 'option_labels', 'message_id', 'thread_id', 'target_bot']) {
-    assert.ok(AUTOMATION_TRIGGER.includes(`body.${field}`), field)
+test('setup guide: the recommended automations stay within Orca limits (at most 12 pick= paths) and their prompt pastes into a shell unchanged', () => {
+  const picks = (trigger: string) => {
+    const match = / pick=(\S+)/.exec(trigger)
+    assert.ok(match, trigger)
+    return match[1].split(',')
   }
-  assert.match(AUTOMATION_TRIGGER, /^webhook\.call subject-from=body\.request_id pick=body\.request_id,body\.conversation_key,/)
+  for (const trigger of [AUTOMATION_TRIGGER, AUTOMATION_GROUP_TRIGGER]) {
+    const paths = picks(trigger)
+    assert.ok(paths.length <= 12, `Orca refuses more than 12 pick= paths (got ${paths.length})`)
+    assert.equal(paths.length, AUTOMATION_MAX_PICK_PATHS)
+    assert.equal(new Set(paths).size, paths.length)
+    assert.deepEqual(paths, [
+      'body.request_id',
+      'body.conversation_key',
+      'body.chat_type',
+      'body.chat_name',
+      'body.text',
+      'body.thread_id',
+      'body.target_bot',
+      'body.thread_bound',
+      'body.thread_link',
+      'body.source',
+      'body.action',
+      'body.option_labels'
+    ])
+    assert.equal((trigger.match(/ where=/g) ?? []).length, 0)
+  }
+  // Default automation: one run per request. Per-group automation: merged by conversation_key.
+  assert.match(AUTOMATION_TRIGGER, /^webhook\.call subject-from=body\.request_id pick=/)
+  assert.match(AUTOMATION_GROUP_TRIGGER, /^webhook\.call subject-from=body\.conversation_key pick=/)
+
   assert.equal(/["`$\\]/.test(AUTOMATION_PROMPT), false, 'no characters a double-quoted shell argument would change')
   for (const tool of ['lark_bridge_open_thread', 'lark_bridge_item_card', 'lark_bridge_ask', "'inline'", "'thread'"]) {
     assert.ok(AUTOMATION_PROMPT.includes(tool), tool)
   }
+  // Fields left out of pick= are pointed at the full request body file the run gets.
+  assert.match(AUTOMATION_PROMPT, /question_id、message_id[^。]*完整请求体文件/)
+  assert.match(AUTOMATION_PROMPT, /每个 request_id 都要各自用 lark_bridge_complete 或 lark_bridge_fail 收尾/)
+
   const command = buildAutomationCommand('MyBot')
+  assert.ok(command.includes(`--on "${AUTOMATION_TRIGGER}"`))
   assert.ok(command.includes(`--prompt "${AUTOMATION_PROMPT}"`))
+  assert.ok(command.includes('--runs-in new'))
+  const group = buildGroupAutomationCommand('My Bot')
+  assert.ok(group.includes("--bot 'My Bot'"))
+  assert.ok(group.includes("--runs-in 'chat:<CHAT_ID>'"))
+  assert.ok(group.includes(`--on "${AUTOMATION_GROUP_TRIGGER}"`))
+  assert.ok(group.includes(`--prompt "${AUTOMATION_PROMPT}"`))
+  assert.ok(buildGroupAutomationCommand('MyBot', 'chat_123').includes('--runs-in chat:chat_123'))
 })
 
 test('step 6: presses are tied to their card message and chat; a failed dispatch reopens the question / clears the pending note', async () => {
