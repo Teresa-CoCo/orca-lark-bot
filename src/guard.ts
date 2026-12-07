@@ -1,6 +1,6 @@
 import { createHash, randomInt } from 'node:crypto'
 import type { LarkIncomingMessage } from './lark/types'
-import { findBotRouteByName } from './routes'
+import { findBotRouteByName, parseAllowedGroups } from './routes'
 import type {
   BotRouteEntry,
   ConversationBinding,
@@ -23,15 +23,9 @@ export function generatePairingCode(now: number): PendingPairingCode {
   }
 }
 
+/** Allowlisted group chat_ids (the `= <webhook url>` part of a line is routing, see `parseAllowedGroups`). */
 export function parseAllowedChatIds(raw: string): string[] {
-  return Array.from(
-    new Set(
-      raw
-        .split(/[\s,;]+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0)
-    )
-  )
+  return parseAllowedGroups(raw).map((g) => g.chatId)
 }
 
 /** Strips leading Feishu @mention placeholders (`@_user_1` or `@Name`) from text. */
@@ -194,6 +188,7 @@ export type GuardDecision =
         | 'already_paired'
         | 'unauthorized_sender'
         | 'empty_prompt'
+        | 'route_missing'
     }
   | {
       action: 'ignore'
@@ -210,6 +205,11 @@ export interface GuardContext {
   allowGroupPrefixWithoutMention?: boolean
   /** Currently configured Feishu App ID; a pre-bound expected Owner only counts for this app. */
   appId?: string
+  /**
+   * Set when the group message belongs to a thread the Bot opened (`lark_bridge_open_thread`):
+   * the paired Owner's plain replies there go to that thread's Bot without @bot (thread stickiness).
+   */
+  stickyThread?: { targetBot: string }
   now: number
 }
 
@@ -218,7 +218,7 @@ export interface GuardContext {
  * mention routing is disabled: Feishu permissions granted for other features (e.g.
  * `im:message.group_msg`) would otherwise let `@Alice` count as `@bot`.
  */
-function messageMentionsBot(msg: LarkIncomingMessage, botOpenId: string | undefined): boolean {
+export function messageMentionsBot(msg: LarkIncomingMessage, botOpenId: string | undefined): boolean {
   if (!botOpenId || !msg.mentions || msg.mentions.length === 0) return false
   return msg.mentions.some((m) => m.openId === botOpenId)
 }
@@ -322,8 +322,10 @@ function evaluateUnpairedDm(msg: LarkIncomingMessage, ctx: GuardContext): GuardD
 
 /**
  * Evaluates access control, 6-digit DM owner pairing, already-paired `/pair` interception,
- * DM direct passthrough + `/<BotName>` multi-bot routing, and opt-in group allowlist
- * (`@bot /<BotName> ...`, or Owner-only `/<BotName> ...` when `allowGroupPrefixWithoutMention`) rules.
+ * DM direct passthrough + `/<BotName>` multi-bot routing, and opt-in group allowlist rules:
+ * Owner `@bot <request>` (default Bot, or the thread's Bot) and `@bot /<BotName> ...`, Owner-only
+ * `/<BotName> ...` when `allowGroupPrefixWithoutMention`, and Owner replies without @bot inside a
+ * thread the Bot opened (`stickyThread`).
  */
 export function evaluateIncomingMessage(
   msg: LarkIncomingMessage,
@@ -386,28 +388,45 @@ export function evaluateIncomingMessage(
     }
   }
 
-  // Group chat: opt-in allowlist + (@bot | Owner prefix-only opt-in) + `/<BotName>` route prefix + owner check.
+  // Group chat: opt-in allowlist, then (verified @bot | Owner `/<BotName>` prefix opt-in | Owner reply
+  // inside a thread the Bot opened) and the owner check.
   if (!ctx.allowedChatIds.includes(msg.chatId)) {
     return { action: 'ignore', reason: 'group_not_allowed' }
   }
 
   const mentioned = messageMentionsBot(msg, ctx.botOpenId)
+  const isOwner = Boolean(ownerState.ownerOpenId) && msg.senderOpenId === ownerState.ownerOpenId
   // Bare-prefix routing needs the original text itself to start with `/<BotName>`: stripping
   // other people's leading mentions would turn `@Alice /Rotta ...` into a bot command.
   const routeMatch = extractBotRouteCommand(msg.text, routes, { stripMentions: mentioned })
-  if (!routeMatch.matched) {
+  const sticky = ctx.stickyThread
+
+  if (!mentioned) {
+    // Without @bot only the paired Owner may trigger; everyone else is ignored silently so the bot
+    // never replies to ordinary group chatter (delivered only with `im:message.group_msg`).
+    if (!isOwner) return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
+    if (routeMatch.matched) {
+      // `/<BotName> ...`: opt-in prefix mode, or an explicit route inside a thread the Bot opened.
+      if (!ctx.allowGroupPrefixWithoutMention && !sticky) {
+        return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
+      }
+      return dispatchToRoute(routeMatch.route, routeMatch.prompt, msg, ctx, false)
+    }
+    if (sticky) {
+      // Thread stickiness: a plain Owner reply in a thread the Bot opened is a comment for that Bot.
+      const route = findBotRouteByName(routes, sticky.targetBot)
+      if (!route) return stickyRouteMissing(sticky.targetBot)
+      const prompt = cleanGroupPrompt(msg.text, msg, ctx.botOpenId)
+      if (!prompt) return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
+      return dispatchToRoute(route, prompt, msg, ctx, false)
+    }
     return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
   }
-  if (!mentioned) {
-    // Without @bot only the paired Owner may trigger (when opted in); everyone else is ignored
-    // silently so the bot never replies to ordinary group chatter.
-    const isOwner = Boolean(ownerState.ownerOpenId) && msg.senderOpenId === ownerState.ownerOpenId
-    if (!ctx.allowGroupPrefixWithoutMention || !isOwner) {
-      return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
-    }
-  }
 
-  if (!ownerState.ownerOpenId || msg.senderOpenId !== ownerState.ownerOpenId) {
+  if (!isOwner) {
+    // Explicit `@bot /<BotName>` from someone else gets a clear refusal; plain `@bot` chatter from
+    // anyone but the Owner stays silent.
+    if (!routeMatch.matched) return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
     return {
       action: 'reply_only',
       reason: 'unauthorized_sender',
@@ -415,19 +434,72 @@ export function evaluateIncomingMessage(
     }
   }
 
-  if (!routeMatch.prompt) {
+  if (routeMatch.matched) {
+    return dispatchToRoute(routeMatch.route, routeMatch.prompt, msg, ctx, true)
+  }
+  // `@bot /Unknown ...`: a `/<BotName>` that matches no route is never sent to another Bot.
+  const unknownCommand = /^\/([^\s/:：]+)(?:$|[\s:：])/.exec(routeMatch.prompt)
+  if (unknownCommand) {
+    return {
+      action: 'reply_only',
+      reason: 'route_missing',
+      replyText: `没有名为 \`/${unknownCommand[1]}\` 的 Orca Bot。可用：${routes.map((r) => `\`/${r.name}\``).join('、')}；直接 \`@机器人 <需求>\` 会交给 ${defaultRoute.name}。`
+    }
+  }
+  // Plain `@bot <request>`: the thread's Bot inside a thread it opened, otherwise the default Bot
+  // (in a group with its own webhook, that group's automation).
+  let route = defaultRoute
+  if (sticky) {
+    const stickyRoute = findBotRouteByName(routes, sticky.targetBot)
+    if (!stickyRoute) return stickyRouteMissing(sticky.targetBot)
+    route = stickyRoute
+  }
+  return dispatchToRoute(route, routeMatch.prompt, msg, ctx, true, true)
+}
+
+/** Group prompt: the bot's own @mention placeholders removed; other mentions are kept as-is. */
+function cleanGroupPrompt(text: string, msg: LarkIncomingMessage, botOpenId: string | undefined): string {
+  const botKeys = new Set(
+    (msg.mentions ?? []).filter((m) => botOpenId && m.openId === botOpenId && m.key).map((m) => m.key)
+  )
+  if (botKeys.size === 0) return text.trim()
+  return text
+    .replace(/@_user_\d+/g, (key) => (botKeys.has(key) ? '' : key))
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim()
+}
+
+function stickyRouteMissing(botName: string): GuardDecision {
+  return {
+    action: 'reply_only',
+    reason: 'route_missing',
+    replyText: `这个话题绑定的 Orca Bot「${botName}」已不在插件路由里（targetBot / botRoutes），请用 \`@机器人 /<BotName> <需求>\` 指定 Bot。`
+  }
+}
+
+function dispatchToRoute(
+  route: BotRouteEntry,
+  rawPrompt: string,
+  msg: LarkIncomingMessage,
+  ctx: GuardContext,
+  mentioned: boolean,
+  plainMention = false
+): GuardDecision {
+  const promptText = cleanGroupPrompt(rawPrompt, msg, ctx.botOpenId)
+  if (!promptText) {
     return {
       action: 'reply_only',
       reason: 'empty_prompt',
-      replyText: `请在 \`/${routeMatch.route.name}\` 后附带具体任务内容，例如：\`${mentioned ? '@机器人 ' : ''}/${routeMatch.route.name} 帮我看下当前分支改动\`。`
+      replyText: plainMention
+        ? '请在 `@机器人` 后附带具体需求，例如：`@机器人 帮我看下当前分支改动`。'
+        : `请在 \`/${route.name}\` 后附带具体任务内容，例如：\`${mentioned ? '@机器人 ' : ''}/${route.name} 帮我看下当前分支改动\`。`
     }
   }
-
   return {
     action: 'dispatch',
-    targetBot: routeMatch.route.name,
-    webhookUrl: routeMatch.route.webhookUrl,
-    promptText: routeMatch.prompt,
+    targetBot: route.name,
+    webhookUrl: route.webhookUrl,
+    promptText,
     replyInThreadPreferred: true
   }
 }

@@ -36,6 +36,22 @@ export const MINIMAL_TENANT_SCOPES: readonly string[] = [
 /** Events the bridge needs, subscribed with the app (tenant) identity. */
 export const REQUIRED_TENANT_EVENTS: readonly string[] = ['im.message.receive_v1']
 
+/**
+ * Extra scopes for group items: `im:message.group_msg` (thread stickiness: the Owner's replies in a
+ * bot-opened thread without @bot) and `im:chat:readonly` (group names for `chat_name` / discovery).
+ */
+export const GROUP_ITEM_TENANT_SCOPES: readonly string[] = ['im:message.group_msg', 'im:chat:readonly']
+/** Card button callbacks (decision cards, item card buttons), received over the long connection. */
+export const GROUP_ITEM_CALLBACKS: readonly string[] = ['card.action.trigger']
+
+/** Addons for the "补配置" launcher link: only what group items add on top of the minimal app. */
+export function buildGroupItemAddons(): RegistrationAddons {
+  return {
+    scopes: { tenant: [...GROUP_ITEM_TENANT_SCOPES], user: [] },
+    callbacks: { items: [...GROUP_ITEM_CALLBACKS] }
+  }
+}
+
 export type TenantBrand = 'feishu' | 'lark'
 
 /**

@@ -12,7 +12,10 @@ import { BridgeEngine } from './bridge-engine'
 import {
   AppRegistrationClient,
   AppRegistrationError,
+  buildGroupItemAddons,
   buildMinimalAddons,
+  GROUP_ITEM_CALLBACKS,
+  GROUP_ITEM_TENANT_SCOPES,
   buildPrefillUrl,
   openBaseForBrand,
   type AppRegistrationClientOptions,
@@ -22,8 +25,8 @@ import {
 import { createLarkTransport } from './lark/node-sdk-transport'
 import type { LarkTransport, LarkTransportStatus } from './lark/types'
 import { currentModuleUrl, resolvePluginDir, UNRESOLVED_PLUGIN_DIR, type PluginDirInfo } from './plugin-dir'
-import type { SettingsPatch } from './protocol'
-import { findBotRouteByName, resolveBotRoutes } from './routes'
+import type { ScopeHelper, SettingsPatch } from './protocol'
+import { appendAllowedChatId, findBotRouteByName, parseAllowedGroups, resolveBotRoutes } from './routes'
 import { BridgeStore, STORAGE_KEYS } from './store'
 import {
   DEFAULT_REQUEST_TIMEOUT_SEC,
@@ -228,7 +231,11 @@ export class BridgeWorkerController {
       webhookUrl: this.settings.webhookUrl,
       botRoutes: this.settings.botRoutes
     })
-    return routes.some((r) => r.webhookUrl.trim().length > 0)
+    // A group's own webhook (`oc_xxx = https://...` in allowedChatIds) also needs the callback server.
+    return (
+      routes.some((r) => r.webhookUrl.trim().length > 0) ||
+      parseAllowedGroups(this.settings.allowedChatIds).some((g) => Boolean(g.webhookUrl))
+    )
   }
 
   private hasCredentialsReady(): boolean {
@@ -464,7 +471,10 @@ export class BridgeWorkerController {
       onProgress: (input) => this.engine.handleBotProgress(input),
       onComplete: (input) => this.engine.handleBotComplete(input),
       onFail: (input) => this.engine.handleBotFail(input),
-      onNotify: (input) => this.engine.handleBotNotify(input)
+      onNotify: (input) => this.engine.handleBotNotify(input),
+      onOpenThread: (input) => this.engine.handleBotOpenThread(input),
+      onItemCard: (input) => this.engine.handleBotItemCard(input),
+      onAsk: (input) => this.engine.handleBotAsk(input)
     }
     const server = new LocalCallbackServer({
       port: this.settings.callbackPort,
@@ -538,7 +548,9 @@ export class BridgeWorkerController {
         (msg) => this.engine.acceptIncomingMessage(msg),
         (status) => {
           if (this.transport === transport) this.applyTransportStatus(status)
-        }
+        },
+        // Card button callbacks: answered (toast / updated card) inside the ACK.
+        (action) => this.engine.acceptCardAction(action)
       )
 
       this.transportStatus = transport.getStatus()
@@ -570,6 +582,8 @@ export class BridgeWorkerController {
       void this.engine.flushPendingDeliveries().catch((err) => {
         this.orca.log(`pending delivery flush failed: ${err instanceof Error ? err.message : String(err)}`)
       })
+      // Allowlisted group names for the panel (best-effort; needs im:chat:readonly).
+      void this.engine.refreshAllowedGroupNames().catch(() => undefined)
     }
     const significant =
       prev.state !== status.state ||
@@ -669,6 +683,7 @@ export class BridgeWorkerController {
     if (this.hasAnyWebhookConfigured() && !this.callbackServer) {
       await this.ensureCallbackServer()
     }
+    void this.engine.refreshAllowedGroupNames().catch(() => undefined)
     const snap = this.engine.getSnapshot()
     this.engine.emitSnapshot()
     if (this.shouldAutoReconnect(credentialsChanged)) {
@@ -897,8 +912,46 @@ export class BridgeWorkerController {
 
       this.orca.panels.handle('bridge.cancelAppRegistration', async () => {
         return this.cancelAppRegistration()
+      }),
+
+      this.orca.panels.handle('bridge.allowDiscoveredGroup', async ({ chatId }) => {
+        const id = typeof chatId === 'string' ? chatId.trim() : ''
+        if (!/^oc_[A-Za-z0-9_-]+$/.test(id)) {
+          throw Object.assign(new Error('chatId must be a Feishu group chat_id (oc_...)'), { code: 'invalid_params' })
+        }
+        await this.writeSettingsPatch({ allowedChatIds: appendAllowedChatId(this.settings.allowedChatIds, id) })
+        await this.engine.dismissDiscoveredGroup(id)
+        return this.applyConfigChange(false)
+      }),
+
+      this.orca.panels.handle('bridge.dismissDiscoveredGroup', async ({ chatId }) => {
+        await this.engine.dismissDiscoveredGroup(typeof chatId === 'string' ? chatId.trim() : '')
+        return this.engine.getSnapshot()
+      }),
+
+      this.orca.panels.handle('bridge.getScopeHelper', async () => {
+        await this.reloadConfig()
+        return this.buildScopeHelper()
       })
     )
+  }
+
+  /** Launcher link + manual console steps for the group-item scopes and the card callback. */
+  buildScopeHelper(): ScopeHelper {
+    const appId = this.settings.appId.trim()
+    const domain = this.settings.domain.replace(/\/+$/, '')
+    return {
+      url: appId ? buildPrefillUrl(domain, appId, buildGroupItemAddons()) : undefined,
+      consoleUrl: appId ? `${domain}/app/${encodeURIComponent(appId)}` : undefined,
+      scopes: [...GROUP_ITEM_TENANT_SCOPES],
+      callbacks: [...GROUP_ITEM_CALLBACKS],
+      manualSteps: [
+        '开发者后台 → 你的应用 → 权限管理：开通 im:message.group_msg（获取群组中所有消息，敏感权限；用于话题粘性）和 im:chat:readonly（获取群组信息；用于群名）。',
+        '事件与回调 → 回调配置：订阅方式选「使用长连接接收回调」，添加回调「卡片回传交互」card.action.trigger（决策卡和事项卡按钮要用）。',
+        '版本管理与发布：创建新版本并发布；企业开启了审核时需要管理员通过。',
+        '回到 Lark Bot 面板点 Reconnect，让长连接按新配置重连。'
+      ]
+    }
   }
 
   private registerCommands(): void {

@@ -10,7 +10,10 @@ import { truncateRunes } from './lark/message-content'
 import type {
   BridgeRequestRecord,
   ConversationBinding,
-  OwnerPairingState
+  DiscoveredGroup,
+  OwnerPairingState,
+  QuestionRecord,
+  ThreadBinding
 } from './types'
 
 export type { KeyValueStorage } from './bounded-storage'
@@ -21,8 +24,27 @@ export const STORAGE_KEYS = {
   requests: 'bridge:requests:v1',
   owner: 'bridge:owner:v1',
   /** Setup wizard facts that survive restarts (MCP bridge last seen). */
-  setup: 'bridge:setup:v1'
+  setup: 'bridge:setup:v1',
+  /** Threads opened by the Bot (thread bindings + item card state). */
+  threads: 'bridge:threads:v1',
+  /** Decision cards posted with lark_bridge_ask. */
+  questions: 'bridge:questions:v1',
+  /** Non-allowlisted groups that @-mentioned the bot (panel only). */
+  discoveredGroups: 'bridge:groups:discovered:v1',
+  /** Group display names read from Feishu (cache). */
+  chatNames: 'bridge:groups:names:v1'
 } as const
+
+export const MAX_THREAD_ENTRIES = 300
+export const MAX_QUESTION_ENTRIES = 200
+export const MAX_DISCOVERED_GROUPS = 20
+const MAX_CHAT_NAMES = 200
+
+export interface ChatNameEntry {
+  chatId: string
+  name: string
+  fetchedAt: number
+}
 
 const MAX_DEDUPE_ENTRIES = 1000
 const MAX_BINDING_ENTRIES = 500
@@ -82,16 +104,24 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
 export class BridgeStore {
   private readonly bindings: BoundedCollection
   private readonly requests: BoundedCollection
+  private readonly threads: BoundedCollection
+  private readonly questions: BoundedCollection
   private loading?: Promise<void>
   private dedupeMap = new Map<string, number>()
   private bindingsMap = new Map<string, ConversationBinding>()
   private requestsMap = new Map<string, BridgeRequestRecord>()
+  private threadsMap = new Map<string, ThreadBinding>()
+  private questionsMap = new Map<string, QuestionRecord>()
+  private discovered: DiscoveredGroup[] = []
+  private chatNames = new Map<string, ChatNameEntry>()
   private ownerState: OwnerPairingState = {}
   private writeChain: Promise<unknown> = Promise.resolve()
 
   constructor(private readonly storage: KeyValueStorage) {
     this.bindings = new BoundedCollection(storage, STORAGE_KEYS.bindings)
     this.requests = new BoundedCollection(storage, STORAGE_KEYS.requests)
+    this.threads = new BoundedCollection(storage, STORAGE_KEYS.threads)
+    this.questions = new BoundedCollection(storage, STORAGE_KEYS.questions)
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -112,12 +142,43 @@ export class BridgeStore {
   }
 
   private async loadState(): Promise<void> {
-    const [rawDedupe, rawBindings, rawRequests, rawOwner] = await Promise.all([
-      this.storage.get(STORAGE_KEYS.dedupe),
-      this.bindings.load(),
-      this.requests.load(),
-      this.storage.get(STORAGE_KEYS.owner)
-    ])
+    const [rawDedupe, rawBindings, rawRequests, rawOwner, rawThreads, rawQuestions, rawDiscovered, rawNames] =
+      await Promise.all([
+        this.storage.get(STORAGE_KEYS.dedupe),
+        this.bindings.load(),
+        this.requests.load(),
+        this.storage.get(STORAGE_KEYS.owner),
+        this.threads.load(),
+        this.questions.load(),
+        this.storage.get(STORAGE_KEYS.discoveredGroups),
+        this.storage.get(STORAGE_KEYS.chatNames)
+      ])
+
+    this.threadsMap.clear()
+    for (const item of rawThreads) {
+      if (isObject(item) && typeof item.conversationKey === 'string' && typeof item.threadId === 'string') {
+        this.threadsMap.set(item.conversationKey, item as unknown as ThreadBinding)
+      }
+    }
+    this.questionsMap.clear()
+    for (const item of rawQuestions) {
+      if (isObject(item) && typeof item.questionId === 'string' && typeof item.messageId === 'string') {
+        this.questionsMap.set(item.questionId, item as unknown as QuestionRecord)
+      }
+    }
+    this.discovered = Array.isArray(rawDiscovered)
+      ? (rawDiscovered.filter(
+          (item) => isObject(item) && typeof item.chatId === 'string'
+        ) as unknown as DiscoveredGroup[])
+      : []
+    this.chatNames.clear()
+    if (Array.isArray(rawNames)) {
+      for (const item of rawNames) {
+        if (isObject(item) && typeof item.chatId === 'string' && typeof item.name === 'string') {
+          this.chatNames.set(item.chatId, item as unknown as ChatNameEntry)
+        }
+      }
+    }
 
     this.dedupeMap.clear()
     if (Array.isArray(rawDedupe)) {
@@ -330,6 +391,172 @@ export class BridgeStore {
       next.set(requestId, structuredClone(updated))
       await this.commitRequests(next)
       return structuredClone(updated)
+    })
+  }
+
+  // ---- Bot-opened threads -------------------------------------------------------------------
+
+  getThread(conversationKey: string): ThreadBinding | undefined {
+    const found = this.threadsMap.get(conversationKey)
+    return found ? structuredClone(found) : undefined
+  }
+
+  /** The binding of the thread a group message belongs to (same chat), if the Bot opened it. */
+  findThread(chatId: string, threadId: string): ThreadBinding | undefined {
+    for (const item of this.threadsMap.values()) {
+      if (item.threadId === threadId && item.chatId === chatId) return structuredClone(item)
+    }
+    return undefined
+  }
+
+  /** Newest first. */
+  listThreads(): ThreadBinding[] {
+    return Array.from(this.threadsMap.values())
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .map((item) => structuredClone(item))
+  }
+
+  async saveThread(binding: ThreadBinding): Promise<ThreadBinding> {
+    return this.enqueue(async () => {
+      await this.load()
+      await this.commitThread(structuredClone(binding))
+      return structuredClone(binding)
+    })
+  }
+
+  async updateThread(
+    conversationKey: string,
+    updater: (current: ThreadBinding) => ThreadBinding
+  ): Promise<ThreadBinding | null> {
+    return this.enqueue(async () => {
+      await this.load()
+      const current = this.threadsMap.get(conversationKey)
+      if (!current) return null
+      const updated = updater(structuredClone(current))
+      await this.commitThread(structuredClone(updated))
+      return structuredClone(updated)
+    })
+  }
+
+  private async commitThread(binding: ThreadBinding): Promise<void> {
+    const next = new Map(this.threadsMap)
+    next.set(binding.conversationKey, binding)
+    if (next.size > MAX_THREAD_ENTRIES) {
+      // Closed items go first, then the least recently active threads.
+      const closed = (t: ThreadBinding) =>
+        t.itemCard?.spec.status === 'done' || t.itemCard?.spec.status === 'canceled' ? 0 : 1
+      const victims = Array.from(next.values())
+        .filter((t) => t.conversationKey !== binding.conversationKey)
+        .sort((a, b) => closed(a) - closed(b) || a.updatedAt - b.updatedAt)
+        .slice(0, next.size - MAX_THREAD_ENTRIES)
+      for (const t of victims) next.delete(t.conversationKey)
+    }
+    await this.threads.save(Array.from(next.values()))
+    this.threadsMap = next
+  }
+
+  // ---- Decision cards -----------------------------------------------------------------------
+
+  getQuestion(questionId: string): QuestionRecord | undefined {
+    const found = this.questionsMap.get(questionId)
+    return found ? structuredClone(found) : undefined
+  }
+
+  findQuestionByMessage(messageId: string): QuestionRecord | undefined {
+    for (const item of this.questionsMap.values()) {
+      if (item.messageId === messageId) return structuredClone(item)
+    }
+    return undefined
+  }
+
+  async saveQuestion(record: QuestionRecord): Promise<QuestionRecord> {
+    return this.enqueue(async () => {
+      await this.load()
+      await this.commitQuestion(structuredClone(record))
+      return structuredClone(record)
+    })
+  }
+
+  async updateQuestion(
+    questionId: string,
+    updater: (current: QuestionRecord) => QuestionRecord
+  ): Promise<QuestionRecord | null> {
+    return this.enqueue(async () => {
+      await this.load()
+      const current = this.questionsMap.get(questionId)
+      if (!current) return null
+      const updated = updater(structuredClone(current))
+      await this.commitQuestion(structuredClone(updated))
+      return structuredClone(updated)
+    })
+  }
+
+  private async commitQuestion(record: QuestionRecord): Promise<void> {
+    const next = new Map(this.questionsMap)
+    next.set(record.questionId, record)
+    if (next.size > MAX_QUESTION_ENTRIES) {
+      const victims = Array.from(next.values())
+        .filter((q) => q.questionId !== record.questionId)
+        .sort((a, b) => (a.answered ? 0 : 1) - (b.answered ? 0 : 1) || a.updatedAt - b.updatedAt)
+        .slice(0, next.size - MAX_QUESTION_ENTRIES)
+      for (const q of victims) next.delete(q.questionId)
+    }
+    await this.questions.save(Array.from(next.values()))
+    this.questionsMap = next
+  }
+
+  // ---- Group discovery & names --------------------------------------------------------------
+
+  /** Newest first. */
+  listDiscoveredGroups(): DiscoveredGroup[] {
+    return structuredClone([...this.discovered].sort((a, b) => b.lastSeenAt - a.lastSeenAt))
+  }
+
+  /**
+   * Inserts or updates one discovered group (`updater` receives the current entry, if any) and
+   * keeps the newest `MAX_DISCOVERED_GROUPS`.
+   */
+  async upsertDiscoveredGroup(
+    chatId: string,
+    updater: (current: DiscoveredGroup | undefined) => DiscoveredGroup
+  ): Promise<DiscoveredGroup> {
+    return this.enqueue(async () => {
+      await this.load()
+      const current = this.discovered.find((g) => g.chatId === chatId)
+      const updated = updater(current ? structuredClone(current) : undefined)
+      const next = [updated, ...this.discovered.filter((g) => g.chatId !== chatId)]
+        .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+        .slice(0, MAX_DISCOVERED_GROUPS)
+      await writeBoundedValue(this.storage, STORAGE_KEYS.discoveredGroups, next)
+      this.discovered = next
+      return structuredClone(updated)
+    })
+  }
+
+  async removeDiscoveredGroup(chatId: string): Promise<boolean> {
+    return this.enqueue(async () => {
+      await this.load()
+      if (!this.discovered.some((g) => g.chatId === chatId)) return false
+      const next = this.discovered.filter((g) => g.chatId !== chatId)
+      await writeBoundedValue(this.storage, STORAGE_KEYS.discoveredGroups, next)
+      this.discovered = next
+      return true
+    })
+  }
+
+  getChatName(chatId: string): ChatNameEntry | undefined {
+    const found = this.chatNames.get(chatId)
+    return found ? { ...found } : undefined
+  }
+
+  async saveChatName(entry: ChatNameEntry): Promise<void> {
+    return this.enqueue(async () => {
+      await this.load()
+      const next = new Map(this.chatNames)
+      next.set(entry.chatId, { ...entry })
+      const entries = Array.from(next.values()).sort((a, b) => b.fetchedAt - a.fetchedAt).slice(0, MAX_CHAT_NAMES)
+      await writeBoundedValue(this.storage, STORAGE_KEYS.chatNames, entries)
+      this.chatNames = new Map(entries.map((e) => [e.chatId, e]))
     })
   }
 }

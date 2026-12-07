@@ -3,6 +3,7 @@ import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promi
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { isReplyMode, type ReplyMode } from '../types'
 
 export interface CallbackOutcome {
   ok: boolean
@@ -13,13 +14,30 @@ export interface CallbackOutcome {
   delivery?: 'new_message'
   /** Opaque id of a proactive notify record (shown in the panel request flow). */
   notify_id?: string
+  /** How a group answer was placed (`inline` in the group, or inside a `thread`). */
+  reply_mode?: ReplyMode
+  /** Bound thread: its conversation_key (`thread:<id>` rule), Feishu thread id and AppLink. */
+  conversation_key?: string
+  thread_id?: string
+  thread_link?: string
+  /** `lark_bridge_open_thread` on a request whose thread is already open: nothing new was posted. */
+  already_open?: boolean
+  /** Feishu message posted or patched (item card / decision card / thread intro). */
+  message_id?: string
+  item_card_message_id?: string
+  /** `lark_bridge_item_card`: true when the card was posted (first call), false when patched. */
+  created?: boolean
+  question_id?: string
 }
 
 export interface CallbackHandlers {
   onProgress(input: { requestId: string; text: string; stage?: string }): Promise<CallbackOutcome>
-  onComplete(input: { requestId: string; answer: string }): Promise<CallbackOutcome>
+  onComplete(input: { requestId: string; answer: string; replyMode?: ReplyMode }): Promise<CallbackOutcome>
   onFail(input: { requestId: string; error: string }): Promise<CallbackOutcome>
   onNotify(input: { conversationKey: string; text: string }): Promise<CallbackOutcome>
+  onOpenThread(input: { requestId: string; introMarkdown: string; itemCard?: unknown }): Promise<CallbackOutcome>
+  onItemCard(input: { conversationKey: string; card: unknown }): Promise<CallbackOutcome>
+  onAsk(input: { conversationKey: string; args: Record<string, unknown> }): Promise<CallbackOutcome>
 }
 
 export interface CallbackServerOptions {
@@ -40,6 +58,20 @@ export interface CallbackRuntimeDescriptor {
 }
 
 const MAX_BODY_BYTES = 1024 * 1024 // 1 MiB
+
+type CallbackKind = 'progress' | 'complete' | 'fail' | 'notify' | 'open-thread' | 'item-card' | 'ask'
+
+/** MCP tool name -> callback kind (also the `/callback/<kind>` HTTP route). */
+const TOOL_KINDS: Record<string, CallbackKind> = {
+  lark_bridge_report_progress: 'progress',
+  lark_bridge_complete: 'complete',
+  lark_bridge_fail: 'fail',
+  lark_bridge_notify: 'notify',
+  lark_bridge_open_thread: 'open-thread',
+  lark_bridge_item_card: 'item-card',
+  lark_bridge_ask: 'ask'
+}
+const CALLBACK_ROUTES = new Set<string>(Object.values(TOOL_KINDS).map((kind) => `/callback/${kind}`))
 
 export function defaultRuntimeDescriptorPath(): string {
   return join(homedir(), '.orca-lark-bot-bridge', 'runtime.json')
@@ -94,11 +126,37 @@ function verifyBearer(header: string | undefined, expectedToken: string): boolea
   return timingSafeEqual(a, b)
 }
 
-const MCP_TOOLS = [
+const ITEM_CARD_SCHEMA = {
+  type: 'object',
+  description: 'Item card content: what the Orca item side panel shows.',
+  properties: {
+    title: { type: 'string', description: 'Item title: the thing itself.' },
+    status: {
+      type: 'string',
+      enum: ['planned', 'in_progress', 'needs_you', 'waiting', 'done', 'canceled'],
+      description: 'Item status. done / canceled hide the 完成 / 暂缓 / 取消 buttons (only 重开 remains).'
+    },
+    done_means: { type: 'string', description: 'Done-when criteria.' },
+    description: { type: 'string', description: 'Optional one-line description.' },
+    links: {
+      type: 'array',
+      description: 'Links (Orca item, worker, PR, files...). http(s) URLs are clickable.',
+      items: {
+        type: 'object',
+        properties: { label: { type: 'string' }, url: { type: 'string' } },
+        required: ['url']
+      }
+    },
+    question: { type: 'string', description: 'The open question the item is waiting on, if any.' }
+  },
+  required: ['title', 'status']
+}
+
+export const MCP_TOOLS = [
   {
     name: 'lark_bridge_report_progress',
     description:
-      'Report an interim progress update back to the Feishu card bound to `request_id`.',
+      'Report interim progress for `request_id`. DMs (and Owner-DM mode) update the progress card. In groups nothing is posted before you choose how to answer (the progress stays in the plugin panel); once a thread is open, progress goes to a card in that thread.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -112,12 +170,17 @@ const MCP_TOOLS = [
   {
     name: 'lark_bridge_complete',
     description:
-      'Finish a Feishu request by delivering the final answer to the original Feishu message/thread bound to `request_id`. If the request already timed out, the answer is posted to the same conversation as a new message.',
+      'Finish a Feishu request by delivering the final Markdown answer for `request_id`. In a group, `reply_mode` chooses where: "inline" (default) replies to the original message in the group, no thread; "thread" answers inside a thread under it, opening and binding one if needed (the result then carries the thread conversation_key and thread_link). Messages that already sit in a thread are answered in that thread. If the request already timed out, the answer is posted to the same conversation as a new message.',
     inputSchema: {
       type: 'object',
       properties: {
         request_id: { type: 'string', description: 'Opaque request_id from the Feishu webhook payload.' },
-        answer: { type: 'string', description: 'Final Markdown answer to post back to Feishu.' }
+        answer: { type: 'string', description: 'Final Markdown answer to post back to Feishu.' },
+        reply_mode: {
+          type: 'string',
+          enum: ['inline', 'thread'],
+          description: 'Groups only: inline quick answer (default) or answer in a thread. Ignored for DMs.'
+        }
       },
       required: ['request_id', 'answer']
     }
@@ -125,7 +188,7 @@ const MCP_TOOLS = [
   {
     name: 'lark_bridge_fail',
     description:
-      'Mark a Feishu request as failed and show a clear error state on the Feishu card bound to `request_id`. If the request already timed out, the error is posted to the same conversation as a new message.',
+      'Mark a Feishu request as failed and show a clear error for `request_id`. If the request already timed out, the error is posted to the same conversation as a new message.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -138,17 +201,71 @@ const MCP_TOOLS = [
   {
     name: 'lark_bridge_notify',
     description:
-      'Proactively send a new Markdown message to the Feishu conversation identified by `conversation_key`, at any time (no active request needed: after complete, timeout, or plugin restart). Only the paired Owner DM and groups still in the allowlist are reachable.',
+      'Proactively send a new Markdown message to the Feishu conversation identified by `conversation_key`, at any time (no active request needed: after complete, timeout, or plugin restart). A thread conversation_key posts into that thread. Only the paired Owner DM and groups still in the allowlist are reachable.',
     inputSchema: {
       type: 'object',
       properties: {
         conversation_key: {
           type: 'string',
-          description: 'Opaque conversation_key from an earlier Feishu webhook payload.'
+          description: 'Opaque conversation_key from an earlier Feishu webhook payload or lark_bridge_open_thread.'
         },
         text: { type: 'string', description: 'Markdown message to post into that Feishu conversation.' }
       },
       required: ['conversation_key', 'text']
+    }
+  },
+  {
+    name: 'lark_bridge_open_thread',
+    description:
+      'Group requests only: open a Feishu thread under the original message, post `intro_markdown` there (with `item_card` first, when given, so it sits at the top) and bind the thread. Returns { conversation_key, thread_link, thread_id }: every later message in that thread maps to this conversation_key, and the paired Owner can reply there without @bot. Use it for work that needs follow-up (an Orca item). Calling it again for the same request returns the same thread (already_open).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        request_id: { type: 'string', description: 'Opaque request_id of the group request.' },
+        intro_markdown: { type: 'string', description: 'First reply in the thread (Markdown).' },
+        item_card: ITEM_CARD_SCHEMA
+      },
+      required: ['request_id', 'intro_markdown']
+    }
+  },
+  {
+    name: 'lark_bridge_item_card',
+    description:
+      'Create or update the item card of a thread opened with lark_bridge_open_thread: the first call posts it into the thread, later calls patch the same message in place. Its buttons (完成 / 暂缓 / 取消, or 重开 once done/canceled) come back as a webhook call in that thread with text "[按钮] 完成" etc. and action done | snooze | cancel | reopen; update the card after handling one.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversation_key: { type: 'string', description: 'conversation_key of the bound thread.' },
+        card: ITEM_CARD_SCHEMA
+      },
+      required: ['conversation_key', 'card']
+    }
+  },
+  {
+    name: 'lark_bridge_ask',
+    description:
+      'Post a decision card into the conversation of `conversation_key` (usually an item thread): one button per option with the recommended one highlighted, or checkboxes plus a submit button when multi is true. The paired Owner\'s answer comes back as a webhook call in that conversation with text "[按钮] 选择：<labels>", action "answer", question_id and option_labels; the card then shows who chose what and when and cannot be answered twice. The Owner may also just type an answer.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversation_key: { type: 'string', description: 'Opaque conversation_key (thread, DM or group conversation).' },
+        question: { type: 'string', description: 'The question (Markdown).' },
+        options: {
+          type: 'array',
+          description: '1-10 options.',
+          items: {
+            type: 'object',
+            properties: {
+              label: { type: 'string', description: 'Button text (short).' },
+              detail: { type: 'string', description: 'Optional one-line explanation.' }
+            },
+            required: ['label']
+          }
+        },
+        recommended_index: { type: 'integer', description: '0-based index of the recommended option.' },
+        multi: { type: 'boolean', description: 'Allow choosing several options (default false).' }
+      },
+      required: ['conversation_key', 'question', 'options']
     }
   }
 ]
@@ -301,14 +418,20 @@ export class LocalCallbackServer {
     }
   }
 
-  private async dispatchCallback(
-    kind: 'progress' | 'complete' | 'fail' | 'notify',
-    body: Record<string, unknown>
-  ): Promise<CallbackOutcome> {
-    if (kind === 'notify') {
+  private async dispatchCallback(kind: CallbackKind, body: Record<string, unknown>): Promise<CallbackOutcome> {
+    if (kind === 'notify' || kind === 'item-card' || kind === 'ask') {
       const conversationKey = typeof body.conversation_key === 'string' ? body.conversation_key.trim() : ''
       if (!conversationKey) {
         return { ok: false, code: 'invalid_params', message: 'Missing required string field: conversation_key' }
+      }
+      if (kind === 'item-card') {
+        if (typeof body.card !== 'object' || body.card === null || Array.isArray(body.card)) {
+          return { ok: false, code: 'invalid_params', message: 'Missing required object field: card' }
+        }
+        return this.handlers.onItemCard({ conversationKey, card: body.card })
+      }
+      if (kind === 'ask') {
+        return this.handlers.onAsk({ conversationKey, args: body })
       }
       const text = typeof body.text === 'string' ? body.text : ''
       if (!text.trim()) {
@@ -333,7 +456,19 @@ export class LocalCallbackServer {
       if (!answer.trim()) {
         return { ok: false, code: 'invalid_params', message: 'Missing required string field: answer' }
       }
-      return this.handlers.onComplete({ requestId, answer })
+      const rawMode = typeof body.reply_mode === 'string' ? body.reply_mode.trim().toLowerCase() : undefined
+      if (rawMode !== undefined && rawMode !== '' && !isReplyMode(rawMode)) {
+        return { ok: false, code: 'invalid_params', message: 'reply_mode must be "inline" or "thread"' }
+      }
+      return this.handlers.onComplete(isReplyMode(rawMode) ? { requestId, answer, replyMode: rawMode } : { requestId, answer })
+    }
+    if (kind === 'open-thread') {
+      const introMarkdown = typeof body.intro_markdown === 'string' ? body.intro_markdown : ''
+      if (!introMarkdown.trim()) {
+        return { ok: false, code: 'invalid_params', message: 'Missing required string field: intro_markdown' }
+      }
+      const itemCard = body.item_card === null ? undefined : body.item_card
+      return this.handlers.onOpenThread({ requestId, introMarkdown, itemCard })
     }
     const error = typeof body.error === 'string' && body.error.trim() ? body.error.trim() : 'Unknown error'
     return this.handlers.onFail({ requestId, error })
@@ -380,22 +515,15 @@ export class LocalCallbackServer {
           ? (params.arguments as Record<string, unknown>)
           : {}
 
-      let outcome: CallbackOutcome
-      if (toolName === 'lark_bridge_report_progress') {
-        outcome = await this.dispatchCallback('progress', args)
-      } else if (toolName === 'lark_bridge_complete') {
-        outcome = await this.dispatchCallback('complete', args)
-      } else if (toolName === 'lark_bridge_fail') {
-        outcome = await this.dispatchCallback('fail', args)
-      } else if (toolName === 'lark_bridge_notify') {
-        outcome = await this.dispatchCallback('notify', args)
-      } else {
+      const kind = TOOL_KINDS[toolName]
+      if (!kind) {
         return {
           jsonrpc: '2.0',
           id,
           error: { code: -32601, message: `Unknown tool: ${toolName}` }
         }
       }
+      const outcome = await this.dispatchCallback(kind, args)
 
       return {
         jsonrpc: '2.0',
@@ -453,23 +581,8 @@ export class LocalCallbackServer {
         sendJson(res, 200, { ok: true })
         return
       }
-      if (urlPath === '/callback/progress') {
-        const outcome = await this.dispatchCallback('progress', body)
-        sendJson(res, this.mapOutcomeStatus(outcome), outcome as unknown as Record<string, unknown>)
-        return
-      }
-      if (urlPath === '/callback/complete') {
-        const outcome = await this.dispatchCallback('complete', body)
-        sendJson(res, this.mapOutcomeStatus(outcome), outcome as unknown as Record<string, unknown>)
-        return
-      }
-      if (urlPath === '/callback/fail') {
-        const outcome = await this.dispatchCallback('fail', body)
-        sendJson(res, this.mapOutcomeStatus(outcome), outcome as unknown as Record<string, unknown>)
-        return
-      }
-      if (urlPath === '/callback/notify') {
-        const outcome = await this.dispatchCallback('notify', body)
+      if (CALLBACK_ROUTES.has(urlPath)) {
+        const outcome = await this.dispatchCallback(urlPath.slice('/callback/'.length) as CallbackKind, body)
         sendJson(res, this.mapOutcomeStatus(outcome), outcome as unknown as Record<string, unknown>)
         return
       }

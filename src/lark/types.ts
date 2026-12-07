@@ -88,18 +88,62 @@ export type LarkMessageHandler = (
 ) => void | Promise<void | { completion?: Promise<unknown> }>
 export type LarkStatusHandler = (status: LarkTransportStatus) => void
 
+/**
+ * One `card.action.trigger` callback (a button or form submit on a card the bot sent), normalized
+ * from both the schema 2.0 envelope and the SDK's flattened shape. `token` (delayed-update token)
+ * is never logged.
+ */
+export interface LarkCardAction {
+  eventId?: string
+  operatorOpenId: string
+  /** `context.open_message_id`: the card message that was clicked. */
+  messageId?: string
+  /** `context.open_chat_id`. */
+  chatId?: string
+  tag?: string
+  /** `action.name`: component name (form submit button). */
+  name?: string
+  /** `action.value` of a callback button (object form). */
+  value: Record<string, unknown>
+  /** `action.form_value` for a form submit, keyed by component name. */
+  formValue?: Record<string, unknown>
+}
+
+/** Synchronous callback answer, returned within Feishu's 3 s window (base64 JSON in the WS ACK). */
+export interface LarkCardActionResponse {
+  toast?: { type: 'info' | 'success' | 'error' | 'warning'; content: string }
+  card?: { type: 'raw'; data: Record<string, unknown> }
+}
+
+/**
+ * Resolves with the response once the click is durably handled (no network I/O); `completion` is
+ * the asynchronous follow-up (webhook dispatch) that must not delay the ACK.
+ */
+export type LarkCardActionHandler = (
+  action: LarkCardAction
+) => Promise<{ response: LarkCardActionResponse; completion?: Promise<unknown> }>
+
 export interface LarkTransport {
   readonly kind: 'direct' | 'node-sdk' | 'mock'
-  start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler): Promise<void>
+  start(
+    onMessage: LarkMessageHandler,
+    onStatus?: LarkStatusHandler,
+    onCardAction?: LarkCardActionHandler
+  ): Promise<void>
   stop(): Promise<void>
   getStatus(): LarkTransportStatus
   addReaction(messageId: string, emojiType: string): Promise<string | null>
   deleteReaction(messageId: string, reactionId: string): Promise<void>
+  /**
+   * `strictThread`: with `replyInThread`, fail instead of falling back to a quoted reply when
+   * Feishu refuses the thread (opening a thread must really open one).
+   */
   replyCard(params: {
     messageId: string
     card: Record<string, unknown>
     replyInThread: boolean
     uuid?: string
+    strictThread?: boolean
   }): Promise<LarkReplyResult>
   patchCard(messageId: string, card: Record<string, unknown>): Promise<void>
   replyText(params: {
@@ -113,6 +157,11 @@ export interface LarkTransport {
    * `signal` cancels the lookup (or refuses to start it) once the context deadline passes.
    */
   getMessage(messageId: string, signal?: AbortSignal): Promise<LarkMessageItem[]>
+  /**
+   * Group display name via `GET /open-apis/im/v1/chats/:chat_id` (needs `im:chat:readonly` or
+   * broader). Resolves `undefined` when the group has no name; throws on API / permission errors.
+   */
+  getChatName?(chatId: string, signal?: AbortSignal): Promise<string | undefined>
   /** `POST /open-apis/im/v1/messages?receive_id_type=...` with an interactive card. */
   sendCard(params: {
     target: LarkReceiveTarget

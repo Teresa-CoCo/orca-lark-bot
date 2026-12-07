@@ -1,4 +1,7 @@
 import type {
+  LarkCardAction,
+  LarkCardActionHandler,
+  LarkCardActionResponse,
   LarkIncomingMessage,
   LarkMessageHandler,
   LarkMessageItem,
@@ -71,9 +74,15 @@ export class MockLarkTransport implements LarkTransport {
   /** Receive ids (chat_id / open_id) whose `sendCard` should fail. */
   readonly failSendCardForReceiveIds = new Set<string>()
   readonly failReplyForMessageIds = new Set<string>()
+  /** Group names returned by `getChatName`; an `Error` value is thrown, missing ids resolve undefined. */
+  readonly chatNames = new Map<string, string | Error>()
+  readonly getChatNameCalls: string[] = []
+  /** When false, `replyCard` with `replyInThread` returns no `threadId` (thread id not reported). */
+  reportThreadIds = true
 
   private onMessage?: LarkMessageHandler
   private onStatus?: LarkStatusHandler
+  private onCardAction?: LarkCardActionHandler
   private seq = 0
   private status: LarkTransportStatus
 
@@ -91,9 +100,14 @@ export class MockLarkTransport implements LarkTransport {
     return { ...this.status }
   }
 
-  async start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler): Promise<void> {
+  async start(
+    onMessage: LarkMessageHandler,
+    onStatus?: LarkStatusHandler,
+    onCardAction?: LarkCardActionHandler
+  ): Promise<void> {
     this.onMessage = onMessage
     this.onStatus = onStatus
+    this.onCardAction = onCardAction
     this.status = {
       ...this.status,
       state: 'connected',
@@ -129,6 +143,26 @@ export class MockLarkTransport implements LarkTransport {
     await accepted?.completion
   }
 
+  /**
+   * Delivers a card button callback like the long connection does and returns the synchronous
+   * answer (toast / card) Feishu would show; waits for the asynchronous follow-up as well.
+   */
+  async simulateCardAction(action: LarkCardAction): Promise<LarkCardActionResponse> {
+    if (!this.onCardAction) {
+      throw new Error('MockLarkTransport was started without a card action handler')
+    }
+    const handled = await this.onCardAction(action)
+    await handled.completion
+    return handled.response
+  }
+
+  async getChatName(chatId: string): Promise<string | undefined> {
+    this.getChatNameCalls.push(chatId)
+    const scripted = this.chatNames.get(chatId)
+    if (scripted instanceof Error) throw scripted
+    return scripted
+  }
+
   async addReaction(messageId: string, emojiType: string): Promise<string | null> {
     const reactionId = `rx_${++this.seq}`
     this.reactions.push({ action: 'add', messageId, emojiType, reactionId })
@@ -144,15 +178,19 @@ export class MockLarkTransport implements LarkTransport {
     card: Record<string, unknown>
     replyInThread: boolean
     uuid?: string
+    strictThread?: boolean
   }): Promise<LarkReplyResult> {
     if (this.failReplyForMessageIds.has(params.messageId)) {
       throw new Error(`Simulated replyCard failure (message recalled) for ${params.messageId}`)
     }
-    const replyMessageId = `om_card_${++this.seq}`
     const shouldFallback =
       params.replyInThread && this.failThreadReplyForMessageIds.has(params.messageId)
+    if (shouldFallback && params.strictThread) {
+      throw new Error(`Simulated reply_in_thread rejection for ${params.messageId}`)
+    }
+    const replyMessageId = `om_card_${++this.seq}`
     const repliedInThread = params.replyInThread && !shouldFallback
-    const threadId = repliedInThread ? `omt_reply_${params.messageId}` : undefined
+    const threadId = repliedInThread && this.reportThreadIds ? `omt_reply_${params.messageId}` : undefined
     this.cardReplies.push({
       replyMessageId,
       targetMessageId: params.messageId,

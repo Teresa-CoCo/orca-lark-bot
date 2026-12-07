@@ -124,14 +124,8 @@ test('concurrent out-of-order completion routes each answer back to its exact me
   assert.equal(req2.thread_id, 'omt_thread_2')
   assert.equal(req2.target_bot, 'MyBot')
 
-  // Initial cards were posted to their exact respective messages in-thread.
-  assert.equal(transport.cardReplies.length, 2)
-  const card1 = transport.cardReplies[0]
-  const card2 = transport.cardReplies[1]
-  assert.equal(card1.targetMessageId, 'om_req_1')
-  assert.equal(card1.replyInThread, true)
-  assert.equal(card2.targetMessageId, 'om_req_2')
-  assert.equal(card2.replyInThread, true)
+  // Group requests are acknowledged with a reaction only (no initial card); the Bot answers later.
+  assert.equal(transport.cardReplies.length, 0)
 
   const controller = getActiveBridgeController()
   assert.ok(controller)
@@ -144,6 +138,11 @@ test('concurrent out-of-order completion routes each answer back to its exact me
     text: 'Req-2 正在跑测试'
   })
   assert.equal(prog2.ok, true)
+  // Req-2 sits in a thread: its progress goes to one card in that same thread.
+  assert.equal(transport.cardReplies.length, 1)
+  const card2 = transport.cardReplies[0]
+  assert.equal(card2.targetMessageId, 'om_req_2')
+  assert.equal(card2.replyInThread, true)
 
   fakeNow += 500
   const done2 = await controller.engine.handleBotComplete({
@@ -159,20 +158,19 @@ test('concurrent out-of-order completion routes each answer back to its exact me
   })
   assert.equal(done1.ok, true)
 
-  // Verify card2 got Req-2's answer and NEVER Req-1's, and card1 got Req-1's answer and NEVER Req-2's!
+  // Req-2's progress card is patched with Req-2's answer; Req-1 gets a fresh reply in its own thread.
   const card2FinalPatch = transport.cardPatches
     .filter((p) => p.messageId === card2.replyMessageId)
     .at(-1)
-  const card1FinalPatch = transport.cardPatches
-    .filter((p) => p.messageId === card1.replyMessageId)
-    .at(-1)
-
   assert.ok(card2FinalPatch, 'Req-2 card must be patched with final answer')
-  assert.ok(card1FinalPatch, 'Req-1 card must be patched with final answer')
   assert.match(cardText(card2FinalPatch.card), /ANSWER_FOR_REQ_2_ONLY/)
   assert.equal(/ANSWER_FOR_REQ_1_ONLY/.test(cardText(card2FinalPatch.card)), false)
-  assert.match(cardText(card1FinalPatch.card), /ANSWER_FOR_REQ_1_ONLY/)
-  assert.equal(/ANSWER_FOR_REQ_2_ONLY/.test(cardText(card1FinalPatch.card)), false)
+  assert.equal(transport.cardReplies.length, 2)
+  const card1 = transport.cardReplies[1]
+  assert.equal(card1.targetMessageId, 'om_req_1')
+  assert.equal(card1.replyInThread, true)
+  assert.match(cardText(card1.card), /ANSWER_FOR_REQ_1_ONLY/)
+  assert.equal(/ANSWER_FOR_REQ_2_ONLY/.test(cardText(card1.card)), false)
 
   // Verify OnIt -> DONE reaction swap happened on BOTH original message IDs.
   assert.ok(
@@ -847,7 +845,7 @@ test('supports /<BotName> case-insensitive multi-bot routing, boundary guards, p
   assert.equal(dispatched[0].payload.target_bot, 'Coder')
   assert.equal(dispatched[0].payload.text, '帮我排查构建')
   assert.equal(dispatched[0].webhookUrl, 'https://orca.local/webhook/coder')
-  assert.match(cardText(transport.cardReplies.at(-1)!.card), /Coder/)
+  assert.ok(transport.reactions.some((r) => r.messageId === 'om_group_coder' && r.emojiType === 'OnIt'))
 
   // 8. DM multi-bot routing: `/reviewer 审查 PR` routes to `Reviewer`, plain DM routes to default `MyBot`.
   await transport.simulateIncoming(

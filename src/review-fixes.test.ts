@@ -215,6 +215,7 @@ test('P1-4: SDK logger redacts secrets / URLs / objects; webhook errors never ec
       request_id: 'req_x',
       conversation_key: 'k',
       chat_type: 'p2p',
+      chat_name: '私聊',
       message_id: 'om_x',
       sender_name: 'Owner',
       target_bot: 'Agent',

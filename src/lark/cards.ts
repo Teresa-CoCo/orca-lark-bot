@@ -69,6 +69,11 @@ export interface BuildProgressCardParams {
   note?: string
   /** Set for group requests answered in the Owner DM: adds a source note + jump-back button. */
   source?: { chatId: string; domain: string }
+  /**
+   * Compact reply (no header): used for group answers chosen by the Bot (inline quick answers and
+   * replies inside a thread), so they read like ordinary messages rather than status cards.
+   */
+  compact?: boolean
 }
 
 /**
@@ -181,6 +186,13 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
     if (params.source) {
       elements.push(...sourceElements(params.source))
     }
+    if (params.compact) {
+      elements.push({
+        tag: 'markdown',
+        content: `<font color="grey">${params.botName}${params.stage === 'completed' ? '' : ` · ${meta.title}`} · \`${params.requestId}\`</font>`
+      })
+      return { schema: '2.0', config: { wide_screen_mode: true, update_multi: true }, body: { elements } }
+    }
     elements.push({ tag: 'hr' })
     elements.push({
       tag: 'markdown',
@@ -214,7 +226,21 @@ export function buildNotifyCard(params: {
   botName: string
   notifyId: string
   text: string
+  /** No header: a message inside a thread (e.g. the thread intro). */
+  compact?: boolean
 }): Record<string, unknown> {
+  if (params.compact) {
+    return {
+      schema: '2.0',
+      config: { wide_screen_mode: true, update_multi: true },
+      body: {
+        elements: [
+          { tag: 'markdown', content: truncate(params.text, CARD_TEXT_LIMITS.answer) },
+          { tag: 'markdown', content: `<font color="grey">${truncate(params.botName, MAX_BOT_NAME_RUNES)}</font>` }
+        ]
+      }
+    }
+  }
   return {
     schema: '2.0',
     config: {

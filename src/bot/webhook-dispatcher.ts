@@ -1,20 +1,32 @@
-import type { FeishuChatType } from '../types'
+import type { CardActionKind, FeishuChatType } from '../types'
 
 /**
  * Payload sent to the Orca Bot's `webhook.call` automation.
- * Deliberately excludes Feishu credentials, tenant tokens, and direct reply privileges:
- * the Bot correlates exclusively through opaque `request_id`.
+ * Deliberately excludes Feishu credentials, tenant tokens, chat_id / open_id, and direct reply
+ * privileges: the Bot correlates exclusively through opaque `request_id` / `conversation_key`.
  */
 export interface BotDispatchPayload {
   request_id: string
   conversation_key: string
   chat_type: FeishuChatType
+  /** Group display name (empty when it could not be read); the fixed label `私聊` for DMs. */
+  chat_name: string
   message_id: string
   thread_id?: string
   sender_name: string
   target_bot: string
   text: string
   received_at: string
+  /** Present (true) when the message or button came from a thread the Bot opened (an item thread). */
+  thread_bound?: boolean
+  /** AppLink of that bound thread. */
+  thread_link?: string
+  /** `card_action` when an Owner card button produced this request (text reads `[按钮] ...`). */
+  source?: 'message' | 'card_action'
+  /** Button meaning: `answer` (decision card) or an item card action. */
+  action?: CardActionKind
+  question_id?: string
+  option_labels?: string[]
 }
 
 export interface BotDispatchOptions {

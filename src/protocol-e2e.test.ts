@@ -101,6 +101,15 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
       async onFail() {
         return { ok: true }
       },
+      async onOpenThread() {
+        return { ok: true }
+      },
+      async onItemCard() {
+        return { ok: true }
+      },
+      async onAsk() {
+        return { ok: true }
+      },
       async onNotify(input) {
         if (input.conversationKey === 'conv_revoked') {
           return { ok: false, code: 'forbidden', message: 'This group conversation is no longer in the allowedChatIds allowlist.' }
@@ -207,7 +216,15 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
     const toolsList = responses[1].result as { tools: Array<{ name: string }> }
     assert.deepEqual(
       toolsList.tools.map((t) => t.name),
-      ['lark_bridge_report_progress', 'lark_bridge_complete', 'lark_bridge_fail', 'lark_bridge_notify']
+      [
+        'lark_bridge_report_progress',
+        'lark_bridge_complete',
+        'lark_bridge_fail',
+        'lark_bridge_notify',
+        'lark_bridge_open_thread',
+        'lark_bridge_item_card',
+        'lark_bridge_ask'
+      ]
     )
     const notifyResult = responses.find((r) => r.id === 5)?.result as {
       isError: boolean
@@ -233,6 +250,7 @@ test('OrcaWebhookDispatcher retries fetch failed / 5xx with exponential backoff,
     request_id: 'req_retry_1',
     conversation_key: 'conv_1',
     chat_type: 'p2p' as const,
+    chat_name: '私聊',
     message_id: 'om_retry_1',
     sender_name: 'Owner',
     target_bot: 'MyBot',
@@ -348,6 +366,15 @@ test('LocalCallbackServer owner-checked stop preserves newer instance runtime.js
       async onFail() {
         return { ok: true }
       },
+      async onOpenThread() {
+        return { ok: true }
+      },
+      async onItemCard() {
+        return { ok: true }
+      },
+      async onAsk() {
+        return { ok: true }
+      },
       async onNotify() {
         return { ok: true }
       }
@@ -366,6 +393,15 @@ test('LocalCallbackServer owner-checked stop preserves newer instance runtime.js
         return { ok: true }
       },
       async onFail() {
+        return { ok: true }
+      },
+      async onOpenThread() {
+        return { ok: true }
+      },
+      async onItemCard() {
+        return { ok: true }
+      },
+      async onAsk() {
         return { ok: true }
       },
       async onNotify() {

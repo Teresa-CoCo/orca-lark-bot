@@ -121,7 +121,15 @@ test('allowGroupPrefixWithoutMention: Owner /<BotName> works without @bot; every
   assert.equal(dispatched[0].payload.text, '看下构建')
   assert.equal(dispatched[1].payload.target_bot, 'ayuta')
   assert.equal(dispatched[1].webhookUrl, 'https://orca.local/webhook/ayuta')
-  assert.equal(transport.cardReplies.length, 2, 'in-place mode still replies in the group thread')
+  // In-place group requests are acknowledged with the OnIt reaction only; the Bot picks inline / thread.
+  assert.equal(transport.cardReplies.length, 0, 'no progress card in the group before the Bot answers')
+  assert.deepEqual(
+    transport.reactions.filter((r) => r.action === 'add').map((r) => [r.messageId, r.emojiType]),
+    [
+      ['om_rotta', 'OnIt'],
+      ['om_ayuta', 'OnIt']
+    ]
+  )
 
   // Owner, no @bot, but not a configured route / no prefix / unlisted group -> silently ignored.
   await transport.simulateIncoming(msg({ messageId: 'om_prefix_collision', text: '/Rottabot 不误匹配' }))

@@ -1,7 +1,10 @@
 import type { TransportMode } from '../types'
+import { CARD_ACTION_ERROR_RESPONSE, parseCardActionEvent } from './card-action'
 import { FeishuDirectTransport, type FeishuDirectTransportOptions } from './feishu-transport'
 import { describeMessageContent, parseRawMessageItems } from './message-content'
 import type {
+  LarkCardActionHandler,
+  LarkCardActionResponse,
   LarkIncomingMessage,
   LarkMessageHandler,
   LarkMessageItem,
@@ -113,7 +116,7 @@ interface LarkNodeSdkModule {
     close?(): Promise<void> | void
   }
   EventDispatcher?: new (opts: Record<string, unknown>) => {
-    register(handlers: Record<string, (data: unknown) => Promise<void> | void>): unknown
+    register(handlers: Record<string, (data: unknown) => Promise<unknown> | unknown>): unknown
   }
 }
 
@@ -206,7 +209,11 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     }
   }
 
-  async start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler): Promise<void> {
+  async start(
+    onMessage: LarkMessageHandler,
+    onStatus?: LarkStatusHandler,
+    onCardAction?: LarkCardActionHandler
+  ): Promise<void> {
     this.onStatus = onStatus
     if (!this.sdk.WSClient || !this.sdk.EventDispatcher) {
       throw new Error('@larksuiteoapi/node-sdk WSClient / EventDispatcher unavailable')
@@ -215,7 +222,29 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     // Bounded (BOT_INFO_TIMEOUT_MS): a stalled identity lookup delays the socket by at most 5 s.
     await this.fetchBotInfo()
 
+    const handlers: Record<string, (data: unknown) => Promise<unknown> | unknown> = {}
+    if (onCardAction) {
+      // The SDK dispatches `card.action.trigger` (an `event` frame on the long connection) with the
+      // flattened `{ ...header, ...event }` object and puts the handler's return value into the ACK
+      // (`data`, base64 JSON): that is the toast / updated card Feishu shows to the clicker.
+      handlers['card.action.trigger'] = async (data: unknown): Promise<LarkCardActionResponse | undefined> => {
+        this.setStatus({ lastEventAt: Date.now() })
+        const action = parseCardActionEvent(data)
+        if (!action) return undefined
+        try {
+          const handled = await onCardAction(action)
+          void handled.completion?.catch((err: unknown) => {
+            this.log(`node-sdk card action processing error: ${err instanceof Error ? err.message : String(err)}`)
+          })
+          return handled.response
+        } catch (err) {
+          this.log(`node-sdk card action not handled: ${err instanceof Error ? err.message : String(err)}`)
+          return CARD_ACTION_ERROR_RESPONSE
+        }
+      }
+    }
     const dispatcher = new this.sdk.EventDispatcher({ logger: this.logger }).register({
+      ...handlers,
       'im.message.receive_v1': async (data: unknown) => {
         const raw = data as {
           event_id?: string
@@ -323,6 +352,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     content: string
     replyInThread: boolean
     uuid?: string
+    strictThread?: boolean
   }): Promise<LarkReplyResult> {
     const attempt = async (inThread: boolean, uuid?: string): Promise<LarkReplyResult> => {
       const res = await this.call<{ message_id?: string; thread_id?: string }>('im.message.reply', {
@@ -345,6 +375,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     }
 
     if (!params.replyInThread) return attempt(false, params.uuid)
+    if (params.strictThread) return attempt(true, params.uuid)
     try {
       return await attempt(true, params.uuid)
     } catch {
@@ -357,14 +388,27 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     card: Record<string, unknown>
     replyInThread: boolean
     uuid?: string
+    strictThread?: boolean
   }): Promise<LarkReplyResult> {
     return this.sendReply({
       messageId: params.messageId,
       msgType: 'interactive',
       content: JSON.stringify(params.card),
       replyInThread: params.replyInThread,
-      uuid: params.uuid
+      uuid: params.uuid,
+      strictThread: params.strictThread
     })
+  }
+
+  async getChatName(chatId: string, signal?: AbortSignal): Promise<string | undefined> {
+    signal?.throwIfAborted()
+    const res = await this.call<{ name?: string }>('im.chat.get', {
+      method: 'GET',
+      url: `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`,
+      signal
+    })
+    const name = res.data?.name
+    return typeof name === 'string' && name.trim() ? name.trim() : undefined
   }
 
   async patchCard(messageId: string, card: Record<string, unknown>): Promise<void> {

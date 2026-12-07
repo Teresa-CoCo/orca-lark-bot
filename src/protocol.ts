@@ -1,6 +1,17 @@
 // The panel <-> worker contract, declared once so src/panel.tsx and src/worker.ts stay typed.
 import type { AppRegistrationSnapshot, BridgeSettings, BridgeSnapshot, ConnectionState } from './types'
 
+/** What the group-item features need from the Feishu developer console, as a link and as steps. */
+export interface ScopeHelper {
+  /** Launcher link adding `scopes` + `callbacks` to the configured app; absent without an App ID. */
+  url?: string
+  /** Developer console page of the app. */
+  consoleUrl?: string
+  scopes: string[]
+  callbacks: string[]
+  manualSteps: string[]
+}
+
 export type SettingsPatch = Partial<
   Pick<
     BridgeSettings,
@@ -65,6 +76,26 @@ declare module 'orca' {
     /** Cancels a waiting one-click creation (no-op otherwise). */
     'bridge.cancelAppRegistration': {
       output: AppRegistrationSnapshot
+    }
+    /**
+     * Appends a discovered group's chat_id to `allowedChatIds` (own line, default webhook) and
+     * drops it from the discovery list. Only `oc_...` ids are accepted.
+     */
+    'bridge.allowDiscoveredGroup': {
+      input: { chatId: string }
+      output: BridgeSnapshot
+    }
+    /** Removes a group from the discovery list without allowlisting it. */
+    'bridge.dismissDiscoveredGroup': {
+      input: { chatId: string }
+      output: BridgeSnapshot
+    }
+    /**
+     * Pre-filled developer-console link (`/page/launcher?clientID=...&addons=...`) that adds the
+     * group-item scopes and the card callback, plus the equivalent manual steps.
+     */
+    'bridge.getScopeHelper': {
+      output: ScopeHelper
     }
   }
 

@@ -7,9 +7,11 @@ import {
   unmarshalPbbp2Frame,
   type Pbbp2Frame
 } from './pbbp2-frame'
+import { CARD_ACTION_ERROR_RESPONSE, encodeCardActionAck, parseCardActionEvent } from './card-action'
 import { describeMessageContent, parseRawMessageItems } from './message-content'
 import type {
   LarkBotInfo,
+  LarkCardActionHandler,
   LarkIncomingMessage,
   LarkMention,
   LarkMessageHandler,
@@ -152,6 +154,7 @@ export class FeishuDirectTransport implements LarkTransport {
   private status: LarkTransportStatus
   private onMessage?: LarkMessageHandler
   private onStatus?: LarkStatusHandler
+  private onCardAction?: LarkCardActionHandler
   private running = false
   private ws: WebSocket | null = null
   private pingTimer: ReturnType<typeof setInterval> | null = null
@@ -188,9 +191,14 @@ export class FeishuDirectTransport implements LarkTransport {
     this.onStatus?.(this.getStatus())
   }
 
-  async start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler): Promise<void> {
+  async start(
+    onMessage: LarkMessageHandler,
+    onStatus?: LarkStatusHandler,
+    onCardAction?: LarkCardActionHandler
+  ): Promise<void> {
     this.onMessage = onMessage
     this.onStatus = onStatus
+    this.onCardAction = onCardAction
     if (this.running) return
     this.running = true
     this.backoffMs = MIN_BACKOFF_MS
@@ -364,8 +372,8 @@ export class FeishuDirectTransport implements LarkTransport {
     const startMs = Date.now()
     this.setStatus({ lastEventAt: startMs })
 
-    const sendAck = (code: number): void => {
-      const ackBytes = textEncoder.encode(JSON.stringify({ code, headers: null, data: null }))
+    const sendAck = (code: number, body?: string): void => {
+      const ackBytes = textEncoder.encode(body ?? JSON.stringify({ code, headers: null, data: null }))
       const ackFrame: Pbbp2Frame = {
         ...frame,
         headers: [...frame.headers, { key: 'biz_rt', value: String(Date.now() - startMs) }],
@@ -376,12 +384,40 @@ export class FeishuDirectTransport implements LarkTransport {
       }
     }
 
+    let envelope: unknown = null
+    try {
+      envelope = JSON.parse(textDecoder.decode(payload))
+    } catch {
+      envelope = null
+    }
+
+    // Card button callbacks (`card.action.trigger`) arrive over the same connection as `event`
+    // frames. The toast / updated card answer travels back in the ACK (`data`, base64 JSON), so it
+    // must be ready within Feishu's 3 s window: the handler only does local, durable work before
+    // resolving and continues the webhook dispatch afterwards.
+    const cardAction = this.onCardAction ? parseCardActionEvent(envelope) : null
+    if (cardAction && this.onCardAction) {
+      let handled: Awaited<ReturnType<LarkCardActionHandler>>
+      try {
+        handled = await this.onCardAction(cardAction)
+      } catch (err) {
+        this.log(`feishu card action not handled: ${err instanceof Error ? err.message : String(err)}`)
+        sendAck(200, encodeCardActionAck(200, CARD_ACTION_ERROR_RESPONSE))
+        return
+      }
+      sendAck(200, encodeCardActionAck(200, handled.response))
+      void handled.completion?.catch((err: unknown) => {
+        this.log(`feishu card action processing error: ${err instanceof Error ? err.message : String(err)}`)
+      })
+      return
+    }
+
     // ACK (within Feishu's 3 s window) only once the bridge has durably accepted the event
     // (Phase 1: local guard / dedupe claim / request record, no network I/O). If that fails, a
     // non-200 ACK makes Feishu redeliver. Feishu sends and dispatch (Phase 2) run after the ACK.
     let accepted: void | { completion?: Promise<unknown> } = undefined
-    if (frameType === 'event' && this.onMessage) {
-      const parsed = parseFeishuReceiveEvent(payload)
+    if (frameType === 'event' && this.onMessage && envelope) {
+      const parsed = parseFeishuReceiveEvent(JSON.stringify(envelope))
       if (parsed) {
         try {
           accepted = await this.onMessage(parsed)
@@ -528,6 +564,7 @@ export class FeishuDirectTransport implements LarkTransport {
     content: string
     replyInThread: boolean
     uuid?: string
+    strictThread?: boolean
   }): Promise<LarkReplyResult> {
     const endpoint = `/open-apis/im/v1/messages/${encodeURIComponent(params.messageId)}/reply`
     const attempt = async (inThread: boolean, uuid?: string): Promise<LarkReplyResult> => {
@@ -549,6 +586,7 @@ export class FeishuDirectTransport implements LarkTransport {
       return attempt(false, params.uuid)
     }
 
+    if (params.strictThread) return attempt(true, params.uuid)
     try {
       return await attempt(true, params.uuid)
     } catch (err) {
@@ -565,14 +603,26 @@ export class FeishuDirectTransport implements LarkTransport {
     card: Record<string, unknown>
     replyInThread: boolean
     uuid?: string
+    strictThread?: boolean
   }): Promise<LarkReplyResult> {
     return this.sendReplyInternal({
       messageId: params.messageId,
       msgType: 'interactive',
       content: JSON.stringify(params.card),
       replyInThread: params.replyInThread,
-      uuid: params.uuid
+      uuid: params.uuid,
+      strictThread: params.strictThread
     })
+  }
+
+  async getChatName(chatId: string, signal?: AbortSignal): Promise<string | undefined> {
+    const data = await this.apiRequest<{ name?: string }>(
+      'GET',
+      `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`,
+      undefined,
+      signal
+    )
+    return typeof data.name === 'string' && data.name.trim() ? data.name.trim() : undefined
   }
 
   async patchCard(messageId: string, card: Record<string, unknown>): Promise<void> {
