@@ -1444,6 +1444,8 @@ export class BridgeEngine {
       this.log('card button pressed by someone other than the paired Owner; ignored')
       return { response: toastOnly('warning', '只有本机 Owner 可以操作这张卡片') }
     }
+    // Every press is tied to the card message it came from (`context.open_message_id`).
+    if (!action.messageId) return { response: toastOnly('error', '这张卡片已失效') }
     if (action.value.kind === 'item') return this.acceptItemAction(action)
     return this.acceptAnswer(action)
   }
@@ -1453,7 +1455,11 @@ export class BridgeEngine {
   ): Promise<{ response: LarkCardActionResponse; completion?: Promise<unknown> }> {
     const byId = typeof action.value.q === 'string' ? this.store.getQuestion(action.value.q) : undefined
     const question = byId ?? (action.messageId ? this.store.findQuestionByMessage(action.messageId) : undefined)
-    if (!question || (action.messageId && question.messageId !== action.messageId)) {
+    if (
+      !question ||
+      question.messageId !== action.messageId ||
+      (action.chatId !== undefined && action.chatId !== question.chatId)
+    ) {
       return { response: toastOnly('error', '这个问题已失效') }
     }
     return this.withRequestLock(`q:${question.questionId}`, async () => {
@@ -1503,12 +1509,28 @@ export class BridgeEngine {
         throw err
       }
       this.emitSnapshot()
+      const completion = this.dispatchCardRequest(prepared, route).then(async (result) => {
+        if (result.reason !== 'dispatch_failed') return result
+        // The Bot never got the answer: reopen the question so the Owner can press again.
+        const reopened = await this.store
+          .updateQuestion(current.questionId, (cur) =>
+            cur.answered?.requestId === prepared.record.requestId ? { ...cur, answered: undefined, updatedAt: this.now() } : cur
+          )
+          .catch(() => null)
+        if (reopened && !reopened.answered) {
+          await this.getTransport()
+            ?.patchCard(reopened.messageId, buildQuestionCard({ record: reopened, botName }))
+            .catch((err) => this.log(`re-opening decision card ${reopened.questionId} failed: ${errText(err)}`))
+          this.emitSnapshot()
+        }
+        return result
+      })
       return {
         response: cardResponse(buildQuestionCard({ record: answered, botName }), {
           type: 'success',
           content: `已提交给 ${botName}`
         }),
-        completion: this.dispatchCardRequest(prepared, route)
+        completion
       }
     })
   }
@@ -1521,9 +1543,14 @@ export class BridgeEngine {
     const thread = action.messageId
       ? this.store.listThreads().find((t) => t.itemCard?.messageId === action.messageId)
       : undefined
-    if (!thread) return { response: toastOnly('error', '这张事项卡已失效') }
+    if (!thread || (action.chatId !== undefined && action.chatId !== thread.chatId)) {
+      return { response: toastOnly('error', '这张事项卡已失效') }
+    }
     const key = thread.conversationKey
-    return this.withRequestLock(`thread:${key}`, async () => {
+    // A click only touches local state (answered within Feishu's 3 s window), so it queues behind
+    // other clicks only, never behind a slow item-card PATCH (`thread:<key>`); the store's own write
+    // queue keeps the pendingAction update atomic against a concurrent card update.
+    return this.withRequestLock(`item-click:${key}`, async () => {
       const current = this.store.getThread(key)
       const itemCard = current?.itemCard
       if (!current || !itemCard || itemCard.messageId !== action.messageId) {
@@ -1582,12 +1609,30 @@ export class BridgeEngine {
         throw err
       }
       this.emitSnapshot()
+      const completion = this.dispatchCardRequest(prepared, route).then(async (result) => {
+        if (result.reason !== 'dispatch_failed') return result
+        // The Bot never got the press: drop the pending note so the card reads as before.
+        const cleared = await this.store
+          .updateThread(key, (cur) =>
+            cur.itemCard?.pendingAction?.requestId === prepared.record.requestId
+              ? { ...cur, itemCard: { ...cur.itemCard, pendingAction: undefined } }
+              : cur
+          )
+          .catch(() => null)
+        if (cleared?.itemCard && !cleared.itemCard.pendingAction) {
+          await this.getTransport()
+            ?.patchCard(cleared.itemCard.messageId, buildItemCard({ spec: cleared.itemCard.spec, botName }))
+            .catch((err) => this.log(`restoring item card after a failed dispatch failed: ${errText(err)}`))
+          this.emitSnapshot()
+        }
+        return result
+      })
       return {
         response: cardResponse(buildItemCard({ spec: itemCard.spec, botName, pendingAction }), {
           type: 'success',
           content: `已通知 ${botName}：${ITEM_ACTION_LABELS[itemAction]}`
         }),
-        completion: this.dispatchCardRequest(prepared, route)
+        completion
       }
     })
   }

@@ -47,7 +47,7 @@
    - `im:message:send_as_bot` — 以机器人身份发送/回复消息及更新卡片
    - `im:message.p2p_msg:readonly` — 接收用户发给机器人的私聊消息
    - `im:message.group_at_msg:readonly` — *(可选)* 仅当开启白名单群 `@机器人 /<BotName>` 时需要（无需敏感的全群消息读取权限）
-   - `im:message.group_msg` — *(可选，敏感)* 以下两种场景需要：① 开启 `allowGroupPrefixWithoutMention`（Owner 免 @ 触发）；② 在群里**引用消息**触发时读取被引用内容（飞书要求机器人身份 `GET` 群消息必须具备该权限）。开通后机器人会收到所在群的全部消息，插件对白名单外群聊与非 Owner 未 @ 的消息一律静默丢弃（不回复、不写存储）。仅开通 @ 消息权限时，群内引用上下文降级为一行提示；私聊的引用与合并转发不需要它
+   - `im:message.group_msg` — *(可选，敏感)* 以下两种场景需要：① 开启 `allowGroupPrefixWithoutMention`（Owner 免 @ 触发）；② 在群里**引用消息**触发时读取被引用内容（飞书要求机器人身份 `GET` 群消息必须具备该权限）。开通后机器人会收到所在群的全部消息，插件对白名单外群聊与非 Owner 未 @ 的消息一律静默丢弃（不回复、不写存储；唯一例外是白名单外的群里有人 @机器人 时，把群名和 chat_id 记入面板「发现的群」，见第 4.6 节）。仅开通 @ 消息权限时，群内引用上下文降级为一行提示；私聊的引用与合并转发不需要它
    - `im:message.reactions:write_only` — *(可选)* `OnIt` → `DONE` 表情反馈（缺失时自动降级，不影响主流程）
    - `im:chat:readonly` — *(可选，群聊事项)* 读取群名：webhook 负载的 `chat_name`、面板白名单/发现列表里的群名。缺失时 `chat_name` 为空字符串，其余不受影响
    - `im:message.group_msg` 同时也是**话题粘性**所需的权限（见第 4 节）

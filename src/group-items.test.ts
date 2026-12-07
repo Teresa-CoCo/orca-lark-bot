@@ -85,10 +85,13 @@ async function setup(options: {
   let fakeNow = NOW
   const transport = options.transport ?? new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
   const dispatched: Array<{ payload: BotDispatchPayload; webhookUrl?: string }> = []
+  const webhook = { down: false }
   const dispatcher: BotDispatcher = {
     async dispatch(payload: BotDispatchPayload, opts?: BotDispatchOptions) {
       dispatched.push({ payload, webhookUrl: opts?.webhookUrl })
-      return { accepted: true, statusCode: 200, attempts: 1 }
+      return webhook.down
+        ? { accepted: false, statusCode: 503, attempts: 3, error: 'Orca Webhook 返回 HTTP 503（已重试 3 次）' }
+        : { accepted: true, statusCode: 200, attempts: 1 }
     }
   }
   setWorkerTestOverrides({
@@ -124,6 +127,7 @@ async function setup(options: {
     dispatched,
     controller,
     engine: controller.engine,
+    webhook,
     advance: (ms: number) => (fakeNow += ms)
   }
 }
@@ -890,4 +894,42 @@ test('setup guide: the recommended automation picks the new payload fields and i
   }
   const command = buildAutomationCommand('MyBot')
   assert.ok(command.includes(`--prompt "${AUTOMATION_PROMPT}"`))
+})
+
+test('step 6: presses are tied to their card message and chat; a failed dispatch reopens the question / clears the pending note', async () => {
+  const ctx = await setup()
+  const { key } = await openThread(ctx, 'om_root', { title: '迁移', status: 'in_progress' })
+  const { transport, engine, controller, dispatched } = ctx
+  const asked = await engine.handleBotAsk({ conversationKey: key, args: { question: '选一个', options: ['甲', '乙'] } })
+  const value = { lbb: 1, kind: 'ask', q: asked.question_id, i: 0 }
+  assert.equal((await transport.simulateCardAction(action({ messageId: undefined, value }))).toast?.type, 'error')
+  assert.equal((await transport.simulateCardAction(action({ messageId: asked.message_id, chatId: 'oc_elsewhere', value }))).toast?.type, 'error')
+  const itemMessageId = controller.store.getThread(key)!.itemCard!.messageId
+  const itemPress = action({ messageId: itemMessageId, chatId: 'oc_elsewhere', value: { lbb: 1, kind: 'item', action: 'done' } })
+  assert.equal((await transport.simulateCardAction(itemPress)).toast?.type, 'error')
+  assert.equal(dispatched.length, 1, 'only the original group request was dispatched')
+
+  // Webhook down: the press is reported to the Owner, and the card can be pressed again.
+  ctx.webhook.down = true
+  const failed = await transport.simulateCardAction(action({ messageId: asked.message_id, value }))
+  assert.equal(failed.toast?.type, 'success', 'the press itself was accepted')
+  assert.equal(controller.store.getQuestion(asked.question_id!)?.answered, undefined)
+  const restored = transport.cardPatches.filter((p) => p.messageId === asked.message_id).at(-1)
+  assert.ok(restored, 'the decision card is patched back to unanswered')
+  assert.deepEqual(buttons(restored.card).map((b) => b.text), ['甲', '乙'])
+  assert.match(JSON.stringify(transport.cardReplies.at(-1)?.card), /执行出错/)
+
+  const pressDone = await transport.simulateCardAction(action({ messageId: itemMessageId, value: { lbb: 1, kind: 'item', action: 'done' } }))
+  assert.equal(pressDone.toast?.type, 'success')
+  assert.equal(controller.store.getThread(key)?.itemCard?.pendingAction, undefined)
+  assert.equal(
+    /点了「完成」/.test(JSON.stringify(transport.cardPatches.filter((p) => p.messageId === itemMessageId).at(-1)?.card)),
+    false
+  )
+
+  ctx.webhook.down = false
+  const retried = await transport.simulateCardAction(action({ messageId: asked.message_id, value }))
+  assert.equal(retried.toast?.type, 'success')
+  assert.ok(controller.store.getQuestion(asked.question_id!)?.answered)
+  assert.equal(dispatched.at(-1)?.payload.text, '[按钮] 选择：甲')
 })
