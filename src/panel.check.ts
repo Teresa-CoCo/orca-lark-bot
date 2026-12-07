@@ -148,4 +148,55 @@ export default defineCheck({
       ]
     }
   }
+  ,
+  group_items: {
+    // Per-group webhook routing, a discovered group, and an item thread with a pending button press.
+    settings: {
+      autoConnect: false,
+      appId: 'cli_example_app_id',
+      domain: 'https://open.feishu.cn',
+      targetBot: 'MyBot',
+      webhookUrl: 'https://hooks.example.test/mybot',
+      allowedChatIds: 'oc_group_alpha\noc_group_beta = https://hooks.example.test/beta-chat'
+    },
+    secrets: {
+      [SECRET_APP_SECRET]: 'example_placeholder_secret'
+    },
+    storage: {
+      [STORAGE_KEYS.owner]: {
+        ownerOpenId: 'ou_example_owner',
+        ownerDmChatId: 'oc_example_dm',
+        pairedAt: NOW - 600_000
+      },
+      [STORAGE_KEYS.chatNames]: [{ chatId: 'oc_group_alpha', name: '发布群', fetchedAt: NOW - 60_000 }],
+      [STORAGE_KEYS.discoveredGroups]: [
+        {
+          chatId: 'oc_group_found',
+          name: '试一下',
+          firstSeenAt: NOW - 300_000,
+          lastSeenAt: NOW - 30_000,
+          mentions: 2,
+          ownerMentioned: true
+        }
+      ],
+      [STORAGE_KEYS.threads]: [
+        {
+          conversationKey: 'conv_example_thread',
+          tenantAppScope: 'https://open.feishu.cn|cli_example_app_id|mybot',
+          chatId: 'oc_group_alpha',
+          threadId: 'omt_example_thread',
+          anchorMessageId: 'om_example_root',
+          targetBot: 'MyBot',
+          itemCard: {
+            messageId: 'om_example_item_card',
+            spec: { title: '修复 flaky 测试', status: 'needs_you', doneMeans: 'CI 连续 3 次通过' },
+            updatedAt: NOW - 120_000,
+            pendingAction: { action: 'done', at: NOW - 60_000 }
+          },
+          createdAt: NOW - 3_600_000,
+          updatedAt: NOW - 60_000
+        }
+      ]
+    }
+  }
 })

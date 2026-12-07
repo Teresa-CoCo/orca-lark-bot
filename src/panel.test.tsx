@@ -507,3 +507,89 @@ test('setup commands quote paths with spaces and quotes so both the shell and Or
     `orca bot tools add "node '/opt/\\$HOME/x/scripts/mcp-bridge.mjs'" --name lark-bridge --bot '豆芽'`
   )
 })
+
+test('group items: allowlisted groups with routing, discovered group -> 加入白名单, item threads, capability badges and scope helper', async () => {
+  let state = makeSnapshot({
+    hasAppSecret: true,
+    allowedChatIds: ['oc_team_1', 'oc_team_2'],
+    allowedGroups: [
+      { chatId: 'oc_team_1', name: '发布群', ownWebhook: false },
+      { chatId: 'oc_team_2', ownWebhook: true, webhookUrlPreview: 'https://hooks.orca.test/…' }
+    ],
+    discoveredGroups: [
+      { chatId: 'oc_found_1', name: '试一下', firstSeenAt: 1_795_666_700_000, lastSeenAt: 1_795_666_790_000, mentions: 2, ownerMentioned: true }
+    ],
+    threads: [
+      {
+        conversationKey: 'conv_thread_1',
+        chatName: '发布群',
+        targetBot: 'MyBot',
+        title: '修复 flaky 测试',
+        status: 'needs_you',
+        pendingAction: 'done',
+        createdAt: 1_795_666_700_000,
+        updatedAt: 1_795_666_790_000
+      }
+    ],
+    signals: { cardActionSeenAt: 1_795_666_780_000 },
+    stats: {
+      totalRequests: 0,
+      inFlight: 0,
+      completed: 0,
+      failedOrTimeout: 0,
+      notifications: 0,
+      dedupedMessages: 0,
+      bindingsCount: 0,
+      threadsCount: 1
+    }
+  })
+  const allowed: string[] = []
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state,
+      'bridge.allowDiscoveredGroup': ({ chatId }) => {
+        allowed.push(chatId)
+        state = {
+          ...state,
+          allowedChatIds: [...state.allowedChatIds, chatId],
+          allowedGroups: [...(state.allowedGroups ?? []), { chatId, name: '试一下', ownWebhook: false }],
+          discoveredGroups: []
+        }
+        return state
+      },
+      'bridge.getScopeHelper': () => ({
+        url: 'https://open.feishu.cn/page/launcher?clientID=cli_demo_app&addons=H4sI',
+        consoleUrl: 'https://open.feishu.cn/app/cli_demo_app',
+        scopes: ['im:message.group_msg', 'im:chat:readonly'],
+        callbacks: ['card.action.trigger'],
+        manualSteps: ['开通权限', '回调配置：使用长连接接收回调', '发布版本', 'Reconnect']
+      })
+    }
+  })
+  view = await mount(panel, { host })
+
+  assert.ok(view.find({ type: 'ListItem', text: /发布群/ }))
+  assert.ok(view.find({ text: '默认 webhook' }))
+  assert.ok(view.find({ text: /独立 webhook https:\/\/hooks\.orca\.test/ }))
+  assert.ok(view.find({ text: '试一下' }))
+  assert.ok(view.find({ text: 'Owner @过' }))
+  assert.ok(view.find({ type: 'ListItem', text: /修复 flaky 测试/ }))
+  assert.ok(view.find({ text: '需要你' }))
+  assert.ok(view.find({ text: '等 Bot 处理：完成' }))
+  assert.ok(view.find({ text: '未检测到' }), 'stickiness scope not seen yet')
+  assert.ok(view.find({ text: '收到过' }), 'card callbacks seen')
+
+  await view.press({ text: '加入白名单' })
+  assert.deepEqual(allowed, ['oc_found_1'])
+  assert.equal(view.find({ text: 'Owner @过' }), null)
+  assert.ok(view.find({ text: /已把 oc_found_1 加入群白名单/ }))
+
+  await view.press({ text: '生成补配置链接' })
+  assert.ok(view.find({ text: /im:message\.group_msg、im:chat:readonly/ }))
+  assert.ok(view.find({ type: 'ListItem', text: /使用长连接接收回调/ }))
+  assert.equal(JSON.stringify(view.tree()).includes('hooks.orca.test/secret'), false)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})

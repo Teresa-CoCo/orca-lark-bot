@@ -30,6 +30,7 @@ import {
   type OrcaNode,
   type PanelContext
 } from 'orca'
+import { ITEM_ACTION_LABELS, ITEM_STATUS_META } from './lark/item-cards'
 import { buildAutomationCommand, buildMcpToolCommand, buildSetupChecklist } from './setup-guide'
 import {
   isGroupReplyMode,
@@ -39,7 +40,7 @@ import {
   type ConnectionState,
   type RequestSummary
 } from './types'
-import type { SettingsPatch } from './protocol'
+import type { ScopeHelper, SettingsPatch } from './protocol'
 
 const snapshotAtom = atom<BridgeSnapshot | null>(null)
 const loadingAtom = atom<boolean>(true)
@@ -55,6 +56,8 @@ const timeoutDraftAtom = atom('timeoutDraft', '')
 const wizardWebhookDraftAtom = atom('wizardWebhookDraft', '')
 /** `finishedAt` of the one-click result the user dismissed, so its callout stays hidden. */
 const registrationDismissedAtom = atom<number | null>(null)
+/** Launcher link + manual steps for the group-item scopes / card callback (fetched on demand). */
+const scopeHelperAtom = atom<ScopeHelper | null>(null)
 
 function syncDraftsFromSnapshot(snap: BridgeSnapshot): void {
   if (!read(appIdDraftAtom) && snap.appId) {
@@ -212,6 +215,26 @@ async function handleSaveWizardWebhook(): Promise<void> {
     set(snapshotAtom, snap)
     set(wizardWebhookDraftAtom, '')
     set(noticeAtom, { tone: 'success', text: 'Webhook URL 已保存到插件设置（面板只显示脱敏预览）。' })
+  })
+}
+
+async function handleAllowGroup(chatId: string): Promise<void> {
+  await runAction('allowGroup', async () => {
+    const snap = await plugin.request('bridge.allowDiscoveredGroup', { chatId })
+    set(snapshotAtom, snap)
+    set(noticeAtom, { tone: 'success', text: `已把 ${chatId} 加入群白名单：Owner 在群里 @机器人 即可使用。` })
+  })
+}
+
+async function handleDismissGroup(chatId: string): Promise<void> {
+  await runAction('dismissGroup', async () => {
+    set(snapshotAtom, await plugin.request('bridge.dismissDiscoveredGroup', { chatId }))
+  })
+}
+
+async function handleScopeHelper(): Promise<void> {
+  await runAction('scopeHelper', async () => {
+    set(scopeHelperAtom, await plugin.request('bridge.getScopeHelper'))
   })
 }
 
@@ -459,6 +482,177 @@ function renderOneClickCard(snap: BridgeSnapshot, busy: string | null): OrcaNode
   )
 }
 
+function signalBadge(at: number | undefined, yes: string, no: string): OrcaNode {
+  return <Badge tone={at ? 'success' : 'neutral'}>{at ? yes : no}</Badge>
+}
+
+function renderScopeHelper(helper: ScopeHelper): OrcaNode {
+  return (
+    <Callout tone="accent" icon="link" title="补开权限与卡片回调">
+      <Stack gap="xs">
+        {helper.url ? (
+          <Stack gap="xs">
+            <Text size="xs">在已登录飞书的浏览器打开，确认后到「版本管理与发布」发布新版本：</Text>
+            <Row gap="xs" wrap>
+              <Button size="sm" icon="open-external" onPress={() => void handleOpenExternal(helper.url!)}>
+                在浏览器打开
+              </Button>
+              {helper.consoleUrl ? <Link href={helper.consoleUrl}>打开开发者后台</Link> : null}
+            </Row>
+            <CodeView code={helper.url} label="补配置链接" wrap />
+          </Stack>
+        ) : (
+          <Text size="xs">还没有 App ID：先完成飞书凭证配置，再生成补配置链接。</Text>
+        )}
+        <Text size="xs" muted>
+          会加上权限 {helper.scopes.join('、')} 和回调 {helper.callbacks.join('、')}。如果链接打不开或没有带上回调，按下面的步骤在开发者后台手动配置：
+        </Text>
+        <List label="手动配置步骤">
+          {helper.manualSteps.map((step, i) => (
+            <ListItem key={`step-${i}`} title={`${i + 1}. ${step}`} />
+          ))}
+        </List>
+      </Stack>
+    </Callout>
+  )
+}
+
+function renderGroupsCard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
+  const allowed = snap.allowedGroups ?? snap.allowedChatIds.map((chatId) => ({ chatId, ownWebhook: false }))
+  const discovered = snap.discoveredGroups ?? []
+  const signals = snap.signals ?? {}
+  const helper = read(scopeHelperAtom)
+  return (
+    <Card
+      title="群白名单与话题事项"
+      description="每个群可绑定自己的 webhook（固定到一个 Orca 聊天）；Bot 开的话题就是事项的侧边栏"
+    >
+      <Stack gap="sm">
+        <Text size="sm" weight="semibold">{`白名单群（${allowed.length}）`}</Text>
+        {allowed.length === 0 ? (
+          <Text size="xs" muted>
+            还没有白名单群：把机器人拉进群并 @ 它一次，群会出现在下面的「发现的群」里，点「加入白名单」即可。
+          </Text>
+        ) : (
+          <List label="白名单群">
+            {allowed.map((group) => (
+              <ListItem
+                key={group.chatId}
+                icon="agent"
+                title={('name' in group && group.name) || '（未读到群名）'}
+                description={group.chatId}
+              >
+                <Badge tone={group.ownWebhook ? 'accent' : 'neutral'}>
+                  {group.ownWebhook
+                    ? `独立 webhook${'webhookUrlPreview' in group && group.webhookUrlPreview ? ` ${group.webhookUrlPreview}` : ''}`
+                    : '默认 webhook'}
+                </Badge>
+              </ListItem>
+            ))}
+          </List>
+        )}
+        <Text size="xs" muted>
+          插件设置 allowedChatIds 每行一条：<Code>oc_xxx</Code> 用默认 webhook，<Code>oc_xxx = https://…</Code> 把该群发给默认 Bot
+          的消息送到这个 webhook（每个群一个自动化）；<Code>{'/<BotName>'}</Code> 仍走 botRoutes。
+        </Text>
+        {discovered.length > 0 ? (
+          <Stack gap="xs">
+            <Text size="sm" weight="semibold">{`发现的群（${discovered.length}）：@了机器人但不在白名单，飞书里没有回应`}</Text>
+            {discovered.map((group) => (
+              <Stack key={group.chatId} gap="xs">
+                <Row justify="between" align="center" wrap>
+                  <Text size="sm">{group.name || '（未读到群名，需要 im:chat:readonly）'}</Text>
+                  <Row gap="xs" align="center">
+                    {group.ownerMentioned ? <Badge tone="accent">Owner @过</Badge> : null}
+                    <Badge tone="neutral">{`@ ${group.mentions} 次`}</Badge>
+                  </Row>
+                </Row>
+                <Text size="xs" muted>
+                  <Code>{group.chatId}</Code> · 最近 <RelativeTime at={group.lastSeenAt} />
+                </Text>
+                <Row gap="xs">
+                  <Button size="sm" disabled={busy !== null} onPress={() => void handleAllowGroup(group.chatId)}>
+                    加入白名单
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={busy !== null}
+                    onPress={() => void handleDismissGroup(group.chatId)}
+                  >
+                    忽略
+                  </Button>
+                </Row>
+              </Stack>
+            ))}
+          </Stack>
+        ) : null}
+        <Row justify="between" align="center">
+          <Text size="sm" muted>
+            话题粘性（im:message.group_msg）
+          </Text>
+          {signalBadge(signals.groupMsgSeenAt, '已检测到', '未检测到')}
+        </Row>
+        <Text size="xs" muted>
+          Owner 在 Bot 开的话题里直接回复（不 @、不写 /Bot名）需要这个权限；没有它时话题里仍可用 @机器人 或 @机器人 /&lt;BotName&gt;。
+          本次运行收到过未 @ 机器人的白名单群消息才算检测到。
+        </Text>
+        <Row justify="between" align="center">
+          <Text size="sm" muted>
+            卡片按钮回调（card.action.trigger）
+          </Text>
+          {signalBadge(signals.cardActionSeenAt, '收到过', '还没收到')}
+        </Row>
+        <Row justify="between" align="center">
+          <Text size="sm" muted>
+            群名（im:chat:readonly）
+          </Text>
+          {signals.chatNameReadAt
+            ? signalBadge(signals.chatNameReadAt, '可读取', '')
+            : signals.chatNameErrorAt
+              ? <Badge tone="warning">读取失败</Badge>
+              : signalBadge(undefined, '', '未读取')}
+        </Row>
+        <Row gap="xs">
+          <Button size="sm" variant="outline" icon="link" disabled={busy !== null} onPress={() => void handleScopeHelper()}>
+            生成补配置链接
+          </Button>
+        </Row>
+        {helper ? renderScopeHelper(helper) : null}
+      </Stack>
+    </Card>
+  )
+}
+
+function renderThreadsCard(snap: BridgeSnapshot): OrcaNode {
+  const threads = snap.threads ?? []
+  if (threads.length === 0) return null
+  return (
+    <Card title="话题事项" description={`Bot 开的话题 ${snap.stats.threadsCount ?? threads.length} 个（显示最近 10 个）`}>
+      <List label="Bot 开的话题">
+        {threads.map((thread) => (
+          <ListItem
+            key={thread.conversationKey}
+            icon="flag"
+            title={thread.title ?? '（还没有事项卡）'}
+            description={`${thread.chatName || '群聊'} · ${thread.targetBot}`}
+          >
+            <Row gap="xs" align="center" justify="between">
+              <Row gap="xs" align="center">
+                {thread.status ? <Badge tone="accent">{ITEM_STATUS_META[thread.status].label}</Badge> : null}
+                {thread.pendingAction ? (
+                  <Badge tone="warning">{`等 Bot 处理：${ITEM_ACTION_LABELS[thread.pendingAction]}`}</Badge>
+                ) : null}
+              </Row>
+              <RelativeTime at={thread.updatedAt} muted />
+            </Row>
+          </ListItem>
+        ))}
+      </List>
+    </Card>
+  )
+}
+
 function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
   const steps = buildSetupChecklist(snap)
   const remaining = steps.filter((step) => !step.done).length
@@ -639,7 +833,8 @@ export default function LarkBotPanel() {
             </Row>
           </Row>
           <Text size="xs" muted>
-            白名单群请使用 <Code>{`@机器人 /${snap.targetBot} <需求>`}</Code>
+            白名单群里 Owner 发 <Code>{'@机器人 <需求>'}</Code> 交给 {snap.targetBot}（群配了独立 webhook 时交给该群的自动化），
+            <Code>{'@机器人 /<BotName> <需求>'}</Code> 指定 Bot
             {snap.allowGroupPrefixWithoutMention ? '（Owner 可省略 @机器人）' : ''}；私聊默认直通，也可通过{' '}
             <Code>{'/<BotName> <需求>'}</Code> 路由到已配置的额外 Bot。
           </Text>
@@ -726,6 +921,10 @@ export default function LarkBotPanel() {
           </Text>
         </Stack>
       </Card>
+
+      {renderGroupsCard(snap, busy)}
+
+      {renderThreadsCard(snap)}
 
       <Card title="Owner 认主配对" description="DM 6 位随机配对码认主，未配对前不会唤醒本机 Bot">
         <Stack gap="sm">
@@ -905,6 +1104,12 @@ export default function LarkBotPanel() {
                     <Badge tone={requestTone(req)}>{requestLabel(req)}</Badge>
                     {req.kind === 'notify' ? <Badge tone="accent">Notify</Badge> : null}
                     {req.deliveredLate ? <Badge tone="warning">Late</Badge> : null}
+                    {req.cardAction ? <Badge tone="accent">按钮</Badge> : null}
+                    {req.replyMode === 'thread' || req.threadBound ? (
+                      <Badge tone="neutral">话题</Badge>
+                    ) : req.replyMode === 'inline' ? (
+                      <Badge tone="neutral">群内</Badge>
+                    ) : null}
                     <Badge tone="accent">{req.targetBot}</Badge>
                     <Badge tone="neutral">
                       {req.chatType === 'p2p' ? 'DM' : req.repliedToOwnerDm ? 'Group → DM' : 'Group'}
