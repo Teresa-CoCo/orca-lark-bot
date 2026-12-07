@@ -101,16 +101,16 @@
       {
         "key": "allowedChatIds",
         "title": "Allowed Group Chat IDs",
-        "description": "Comma or newline separated opt-in Feishu group chat_ids where @bot /<BotName> is enabled.",
+        "description": "Opt-in Feishu group chat_ids. One entry per line: 'oc_xxx' (default Bot webhook) or 'oc_xxx = https://<webhook url>' (that group's default-Bot messages go to its own Orca automation); comma-separated ids on one line still work. In these groups the paired Owner's @bot <request> and @bot /<BotName> <request> are handled.",
         "type": "string",
         "default": "",
         "multiline": true,
-        "placeholder": "oc_xxxx, oc_yyyy"
+        "placeholder": "oc_xxxx\noc_yyyy = https://<webhook url for this group>"
       },
       {
         "key": "allowGroupPrefixWithoutMention",
         "title": "Owner /<BotName> Without @bot in Groups",
-        "description": "Opt-in: in allowed groups the paired Owner can send /<BotName> <prompt> without @bot. Requires the sensitive Feishu scope im:message.group_msg (receive all group messages); messages from anyone else without @bot are silently ignored.",
+        "description": "Opt-in: in allowed groups the paired Owner can send /<BotName> <prompt> without @bot. Requires the sensitive Feishu scope im:message.group_msg (receive all group messages), which also enables thread stickiness (the Owner's plain replies in a thread the Bot opened); messages from anyone else without @bot are silently ignored.",
         "type": "boolean",
         "default": false
       },

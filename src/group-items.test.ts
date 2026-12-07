@@ -13,6 +13,7 @@ import { FRAME_METHOD_DATA, marshalPbbp2Frame, unmarshalPbbp2Frame } from './lar
 import type { LarkCardAction, LarkCardActionResponse, LarkIncomingMessage } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
 import { appendAllowedChatId, parseAllowedGroups, routesForChat } from './routes'
+import { AUTOMATION_PROMPT, AUTOMATION_TRIGGER, buildAutomationCommand } from './setup-guide'
 import type { OwnerPairingState } from './types'
 import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
@@ -876,4 +877,17 @@ test('item card / ask inputs are validated and bounded', () => {
     ok: true,
     value: { question: 'q', options: [{ label: 'a', detail: 'd' }, { label: 'b' }], recommendedIndex: 0, multi: true }
   })
+})
+
+test('setup guide: the recommended automation picks the new payload fields and its prompt pastes into a shell unchanged', () => {
+  for (const field of ['chat_name', 'thread_bound', 'thread_link', 'source', 'action', 'question_id', 'option_labels', 'message_id', 'thread_id', 'target_bot']) {
+    assert.ok(AUTOMATION_TRIGGER.includes(`body.${field}`), field)
+  }
+  assert.match(AUTOMATION_TRIGGER, /^webhook\.call subject-from=body\.request_id pick=body\.request_id,body\.conversation_key,/)
+  assert.equal(/["`$\\]/.test(AUTOMATION_PROMPT), false, 'no characters a double-quoted shell argument would change')
+  for (const tool of ['lark_bridge_open_thread', 'lark_bridge_item_card', 'lark_bridge_ask', "'inline'", "'thread'"]) {
+    assert.ok(AUTOMATION_PROMPT.includes(tool), tool)
+  }
+  const command = buildAutomationCommand('MyBot')
+  assert.ok(command.includes(`--prompt "${AUTOMATION_PROMPT}"`))
 })
