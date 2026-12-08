@@ -1,7 +1,7 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { BotDispatchOptions, BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
 import type { LarkIncomingMessage, LarkMessageItem } from './lark/types'
-import { evaluateIncomingMessage } from './guard'
+import { evaluateIncomingMessage, hasOtherMentionOrAll, resolveGroupThreadArbitration } from './guard'
 import { FeishuDirectTransport, parseFeishuReceiveEvent } from './lark/feishu-transport'
 import {
   BARE_FORWARD_TASK,
@@ -747,4 +747,207 @@ test('both transports extract senderUnionId and parse rootId/threadId from reply
   const sdkReply = await sdk.replyText({ messageId: 'om_root', text: 'ok', replyInThread: true })
   assert.equal(sdkReply.rootId, 'om_root')
   assert.equal(sdkReply.threadId, 'omt_sdk')
+})
+
+test('exempt-group non-@ thread auto-reply: @other/@all/post-all/botOpenId-unknown yield, non-owner stays silent, allowNonOwner works', () => {
+  // hasOtherMentionOrAll checks
+  assert.equal(hasOtherMentionOrAll(msg({ text: 'hello @_all please see' })), true)
+  assert.equal(hasOtherMentionOrAll(msg({ text: '@all 大家看下' })), true)
+  assert.equal(hasOtherMentionOrAll(msg({ text: 'contact foo@all.com for info' })), false)
+  assert.equal(hasOtherMentionOrAll(msg({ text: 'use @allow flag' })), false)
+  assert.equal(
+    hasOtherMentionOrAll(
+      msg({
+        messageType: 'post',
+        text: '@所有人 请确认',
+        rawContent: JSON.stringify({ zh_cn: { content: [[{ tag: 'at', user_id: 'all' }, { tag: 'text', text: ' 请确认' }]] } })
+      })
+    ),
+    true
+  )
+  assert.equal(
+    hasOtherMentionOrAll(
+      msg({
+        messageType: 'post',
+        text: '请确认',
+        rawContent: JSON.stringify({ content: [[{ tag: 'at', userId: 'all' }]] })
+      })
+    ),
+    true
+  )
+  assert.equal(
+    hasOtherMentionOrAll(msg({ text: '@_user_1 看看', mentions: [{ key: '@_user_1', openId: 'ou_colleague' }] })),
+    true
+  )
+
+  const defaultRoute = { name: 'Tim', webhookUrl: 'https://w/tim', isDefault: true }
+  const coderRoute = { name: 'Coder', webhookUrl: 'https://w/coder', isDefault: false }
+  const baseCtx = {
+    ownerState: { ownerOpenId: 'ou_owner' },
+    allowedChatIds: ['oc_grp'],
+    exemptGroups: [{ chatId: 'oc_grp', allowNonOwner: false, addedAt: 1 }],
+    defaultRoute,
+    routes: [defaultRoute, coderRoute],
+    botOpenId: 'ou_bot_demo',
+    allowGroupThreadWithoutMention: true,
+    matchedThreadForAutoReply: true,
+    inheritedTargetBot: 'Coder',
+    now: 100
+  }
+
+  // 1. Owner non-@ thread continuation inherits Coder and dispatches.
+  const okOwner = evaluateIncomingMessage(
+    msg({ rootId: 'om_r1', threadId: 'omt_1', text: '再补个单测', mentions: [] }),
+    baseCtx
+  )
+  assert.equal(okOwner.action, 'dispatch')
+  if (okOwner.action === 'dispatch') {
+    assert.equal(okOwner.targetBot, 'Coder')
+    assert.equal(okOwner.senderRole, 'owner')
+    assert.equal(okOwner.viaGroupThreadAutoReply, true)
+    assert.equal(okOwner.replyInThreadPreferred, true)
+  }
+
+  // 2. Toggle off -> silently ignored; explicit @bot still dispatches.
+  const disabled = evaluateIncomingMessage(
+    msg({ rootId: 'om_r1', threadId: 'omt_1', text: '再补个单测', mentions: [] }),
+    { ...baseCtx, allowGroupThreadWithoutMention: false }
+  )
+  assert.deepEqual(disabled, { action: 'ignore', reason: 'group_missing_mention_or_prefix' })
+  const disabledAtBot = evaluateIncomingMessage(
+    msg({ rootId: 'om_r1', threadId: 'omt_1', text: '@_user_1 再补个单测', mentions: BOT_MENTION }),
+    { ...baseCtx, allowGroupThreadWithoutMention: false }
+  )
+  assert.equal(disabledAtBot.action, 'dispatch')
+
+  // 3. Explicit @colleague, @_all, @all, post user_id="all" silently yield.
+  for (const m of [
+    msg({ rootId: 'om_r1', threadId: 'omt_1', text: '@_user_1 你看下', mentions: [{ key: '@_user_1', openId: 'ou_colleague' }] }),
+    msg({ rootId: 'om_r1', threadId: 'omt_1', text: '@_all 通知一下', mentions: [] }),
+    msg({ rootId: 'om_r1', threadId: 'omt_1', text: '@all 通知一下', mentions: [] }),
+    msg({
+      rootId: 'om_r1',
+      threadId: 'omt_1',
+      messageType: 'post',
+      text: '@所有人 通知',
+      rawContent: JSON.stringify({ content: [[{ tag: 'at', user_id: 'all' }]] }),
+      mentions: []
+    })
+  ]) {
+    assert.deepEqual(evaluateIncomingMessage(m, baseCtx), { action: 'ignore', reason: 'group_mentions_other' })
+  }
+
+  // Email foo@all.com and @allow do NOT false-trigger @all yield.
+  const emailMsg = evaluateIncomingMessage(
+    msg({ rootId: 'om_r1', threadId: 'omt_1', text: '发给 foo@all.com 并开启 @allow', mentions: [] }),
+    baseCtx
+  )
+  assert.equal(emailMsg.action, 'dispatch')
+
+  // 4. @selfBot + @colleague dispatches via Branch A.
+  const selfAndOther = evaluateIncomingMessage(
+    msg({
+      rootId: 'om_r1',
+      threadId: 'omt_1',
+      text: '@_user_1 @_user_2 帮我们看下',
+      mentions: [
+        { key: '@_user_1', openId: 'ou_bot_demo' },
+        { key: '@_user_2', openId: 'ou_colleague' }
+      ]
+    }),
+    baseCtx
+  )
+  assert.equal(selfAndOther.action, 'dispatch')
+
+  // 5. botOpenId=undefined: thread msg with mentions yields conservatively; plain text thread continuation still works.
+  const unknownBotWithMention = evaluateIncomingMessage(
+    msg({ rootId: 'om_r1', threadId: 'omt_1', text: '@_user_1 你看下', mentions: [{ key: '@_user_1', openId: 'ou_other' }] }),
+    { ...baseCtx, botOpenId: undefined }
+  )
+  assert.deepEqual(unknownBotWithMention, { action: 'ignore', reason: 'group_mentions_other' })
+  const unknownBotPlain = evaluateIncomingMessage(
+    msg({ rootId: 'om_r1', threadId: 'omt_1', text: '继续执行', mentions: [] }),
+    { ...baseCtx, botOpenId: undefined }
+  )
+  assert.equal(unknownBotPlain.action, 'dispatch')
+
+  // 6. Non-owner with allowNonOwner=false -> strictly silent ignore (NEVER reply_only error in group!).
+  const memberBlocked = evaluateIncomingMessage(
+    msg({ rootId: 'om_r1', threadId: 'omt_1', senderOpenId: 'ou_member', text: '我也问一句', mentions: [] }),
+    baseCtx
+  )
+  assert.deepEqual(memberBlocked, { action: 'ignore', reason: 'group_thread_auto_reply_unauthorized' })
+
+  // 7. Non-owner with allowNonOwner=true -> dispatches as member.
+  const memberAllowed = evaluateIncomingMessage(
+    msg({ rootId: 'om_r1', threadId: 'omt_1', senderOpenId: 'ou_member', text: '我也问一句', mentions: [] }),
+    { ...baseCtx, exemptGroups: [{ chatId: 'oc_grp', allowNonOwner: true, addedAt: 1 }] }
+  )
+  assert.equal(memberAllowed.action, 'dispatch')
+  if (memberAllowed.action === 'dispatch') assert.equal(memberAllowed.senderRole, 'member')
+
+  // 8. Empty/whitespace non-@ thread message -> silent ignore.
+  const emptyThread = evaluateIncomingMessage(
+    msg({ rootId: 'om_r1', threadId: 'omt_1', text: '   ', mentions: [] }),
+    baseCtx
+  )
+  assert.deepEqual(emptyThread, { action: 'ignore', reason: 'group_thread_empty_message' })
+
+  // 9. Shared Owner auto-continues without @bot and auto-pairs.
+  const sharedOwnerContinue = evaluateIncomingMessage(
+    msg({ rootId: 'om_r1', threadId: 'omt_1', senderOpenId: 'ou_owner_app2', senderUnionId: 'on_shared', text: '继续', mentions: [] }),
+    {
+      ...baseCtx,
+      ownerState: {},
+      ownerMode: 'shared',
+      sharedOwner: { ownerUnionId: 'on_shared', pairedAt: 50, sourceBotId: 'default' }
+    }
+  )
+  assert.equal(sharedOwnerContinue.action, 'dispatch')
+  if (sharedOwnerContinue.action === 'dispatch') {
+    assert.equal(sharedOwnerContinue.senderRole, 'owner')
+    assert.equal(sharedOwnerContinue.autoPairedOwnerState?.ownerOpenId, 'ou_owner_app2')
+  }
+
+  // 10. Top-level message without @ or pure human thread -> silent ignore.
+  assert.deepEqual(
+    evaluateIncomingMessage(msg({ text: '顶层闲聊', mentions: [] }), baseCtx),
+    { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
+  )
+  assert.deepEqual(
+    evaluateIncomingMessage(msg({ rootId: 'om_human', threadId: 'omt_human', text: '纯人类话题', mentions: [] }), {
+      ...baseCtx,
+      matchedThreadForAutoReply: false
+    }),
+    { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
+  )
+
+  // 11. resolveGroupThreadArbitration deterministic tie-breaker on equal updatedAt.
+  const b1 = {
+    conversationKey: 'conv_b',
+    feishuBotId: 'bot_b',
+    tenantAppScope: 's',
+    chatId: 'oc_grp',
+    chatType: 'group' as const,
+    threadOrRootId: 'thread:omt_eq',
+    threadId: 'omt_eq',
+    targetBot: 'B',
+    lastRequestId: 'r1',
+    lastMessageId: 'om_1',
+    createdAt: 100,
+    updatedAt: 500
+  }
+  const b2 = {
+    ...b1,
+    conversationKey: 'conv_a',
+    feishuBotId: 'bot_a',
+    targetBot: 'A'
+  }
+  const arb = resolveGroupThreadArbitration(
+    msg({ rootId: 'om_r', threadId: 'omt_eq', text: 'hi' }),
+    [b1, b2],
+    new Set(['bot_a', 'bot_b'])
+  )
+  assert.equal(arb?.binding.feishuBotId, 'bot_a')
+  assert.equal(arb?.matchKind, 'topic_latest')
 })

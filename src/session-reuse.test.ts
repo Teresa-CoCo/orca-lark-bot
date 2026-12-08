@@ -494,3 +494,171 @@ test('callback x-orca-session-id hint binds orcaChatId immediately, and exempt g
   assert.equal(h.transport.sentCards.length, 0)
   h.engine.dispose()
 })
+
+test('exempt-group non-@ thread continuation reuses Orca session, supports extraRoutes inheritance & switching, and records all 4 outbound anchor paths', async () => {
+  const sentToChat: Array<{ chatSessionId: string; text: string }> = []
+  let resolvedUuid = '11111111-1111-4111-8111-111111111111'
+  const sessionClient: OrcaSessionClient = {
+    listLocalBots: async () => [],
+    resolveChatIdFromWebhookRun: async () => resolvedUuid,
+    checkOrReopenChat: async () => ({ status: 'ready' }),
+    sendToChat: async ({ chatSessionId, text }) => {
+      sentToChat.push({ chatSessionId, text })
+      return { ok: true }
+    }
+  }
+
+  const h = makeHarness({ sessionClient })
+  await h.init()
+
+  // Turn 1: @Tim /Coder starts a group thread.
+  const r1 = await h.engine.handleIncomingMessage(
+    makeMsg({ messageId: 'om_route_1', text: '@_user_1 /Coder 帮我写测试', mentions: BOT_MENTION })
+  )
+  assert.equal(r1.reason, 'dispatched')
+  assert.equal(h.webhooks[0].target_bot, 'Coder')
+  const cardCoder1 = h.transport.cardReplies[0]
+  const convCoder = h.webhooks[0].conversation_key
+  assert.ok(h.store.getBinding(convCoder)?.botMessageIds?.includes(cardCoder1.replyMessageId), 'initial progress card recorded in botMessageIds')
+
+  // Complete turn 1 with session hint.
+  await h.engine.handleBotComplete({
+    requestId: r1.requestId!,
+    answer: 'Coder 初版完成',
+    orcaSessionIdHint: `orca_session_id:${resolvedUuid}`
+  })
+
+  // Turn 2: non-@ thread continuation -> inherits Coder and reuses Coder Orca session!
+  const r2 = await h.engine.handleIncomingMessage(
+    makeMsg({
+      messageId: 'om_route_2',
+      rootId: 'om_route_1',
+      parentId: 'om_route_1',
+      threadId: cardCoder1.threadId,
+      text: '再补一个边界用例',
+      mentions: []
+    })
+  )
+  assert.equal(r2.reason, 'dispatched')
+  assert.equal(sentToChat.length, 1)
+  assert.equal(sentToChat[0].chatSessionId, resolvedUuid)
+  assert.match(sentToChat[0].text, /再补一个边界用例/)
+
+  // Turn 3: non-@ thread reply with `/Tim` switches route to Tim!
+  resolvedUuid = '22222222-2222-4222-8222-222222222222'
+  const r3 = await h.engine.handleIncomingMessage(
+    makeMsg({
+      messageId: 'om_route_3',
+      rootId: 'om_route_1',
+      parentId: 'om_route_1',
+      threadId: cardCoder1.threadId,
+      text: '/Tim 总结一下刚才的改动',
+      mentions: []
+    })
+  )
+  assert.equal(r3.reason, 'dispatched')
+  assert.equal(h.webhooks.at(-1)?.target_bot, 'Tim')
+  const convTim = h.webhooks.at(-1)!.conversation_key
+
+  // Turn 4: click-reply directly to Coder's older card (`parentId === cardCoder1.replyMessageId`) -> switches back to Coder via Tier 1!
+  const r4 = await h.engine.handleIncomingMessage(
+    makeMsg({
+      messageId: 'om_route_4',
+      rootId: 'om_route_1',
+      parentId: cardCoder1.replyMessageId,
+      threadId: cardCoder1.threadId,
+      text: '再跑一遍测试',
+      mentions: []
+    })
+  )
+  assert.equal(r4.reason, 'dispatched')
+  assert.equal(sentToChat.length, 2)
+  assert.equal(sentToChat[1].chatSessionId, '11111111-1111-4111-8111-111111111111')
+
+  // Verify outbound path #2 (terminal fallback new card when patchCard fails):
+  const r3ProgressId = h.store.getRequest(r3.requestId!)?.progressMessageId
+  assert.ok(r3ProgressId)
+  h.transport.failPatchForMessageIds.add(r3ProgressId)
+  await h.engine.handleBotComplete({ requestId: r3.requestId!, answer: 'Tim 终端回退新卡' })
+  const fallbackCard = h.transport.cardReplies.at(-1)!
+  assert.ok(h.store.getBinding(convTim)?.botMessageIds?.includes(fallbackCard.replyMessageId), 'terminal fallback card recorded in botMessageIds')
+
+  // Verify outbound path #3 (late timeout result new message):
+  const rLate = await h.engine.handleIncomingMessage(
+    makeMsg({ messageId: 'om_late_1', text: '@_user_1 慢任务', mentions: BOT_MENTION })
+  )
+  const convLate = h.webhooks.at(-1)!.conversation_key
+  await h.engine.handleTimeout(rLate.requestId!)
+  await h.engine.handleBotComplete({ requestId: rLate.requestId!, answer: '迟到结果' })
+  const lateCard = h.transport.cardReplies.at(-1)!
+  assert.ok(h.store.getBinding(convLate)?.botMessageIds?.includes(lateCard.replyMessageId), 'late result card recorded in botMessageIds')
+  // Replying without @ to the late card hits the same conversation!
+  const rLateReply = await h.engine.handleIncomingMessage(
+    makeMsg({
+      messageId: 'om_late_2',
+      rootId: 'om_late_1',
+      parentId: lateCard.replyMessageId,
+      text: '收到，继续下一步',
+      mentions: []
+    })
+  )
+  assert.equal(rLateReply.reason, 'dispatched')
+
+  // Verify outbound path #4 (lark_bridge_notify including top-level sendCard fallback):
+  const timBindingBeforeNotify = h.store.getBinding(convTim)!
+  h.transport.failReplyForMessageIds.add(timBindingBeforeNotify.rootMessageId ?? timBindingBeforeNotify.lastMessageId)
+  const notifyRes = await h.engine.handleBotNotify({ conversationKey: convTim, text: '主动通知卡' })
+  assert.equal(notifyRes.ok, true)
+  const topNotifyCard = h.transport.sentCards.at(-1)!
+  assert.ok(h.store.getBinding(convTim)?.botMessageIds?.includes(topNotifyCard.messageId), 'notify top-level sendCard recorded in botMessageIds')
+  // Replying directly to top-level notify card (`parentId === rootId === topNotifyCard.messageId`) matches via Tier 1!
+  const rNotifyReply = await h.engine.handleIncomingMessage(
+    makeMsg({
+      messageId: 'om_notify_reply',
+      rootId: topNotifyCard.messageId,
+      parentId: topNotifyCard.messageId,
+      text: '这个通知我看完了',
+      mentions: []
+    })
+  )
+  assert.equal(rNotifyReply.reason, 'dispatched')
+  assert.equal(h.store.getRequest(rNotifyReply.requestId!)?.conversationKey, convTim)
+
+  // Non-exempt group / pure human thread / top-level non-@ leave zero dedupe records.
+  const dedupeBefore = h.store.dedupeCount()
+  assert.equal((await h.engine.handleIncomingMessage(makeMsg({ messageId: 'om_ign_1', text: '顶层闲聊', mentions: [] }))).handled, false)
+  assert.equal((await h.engine.handleIncomingMessage(makeMsg({ messageId: 'om_ign_2', chatId: 'oc_other_grp', text: '@_user_1 hi', mentions: BOT_MENTION }))).handled, false)
+  assert.equal((await h.engine.handleIncomingMessage(makeMsg({ messageId: 'om_ign_3', rootId: 'om_human', threadId: 'omt_human', text: '纯人类话题', mentions: [] }))).handled, false)
+  assert.equal(h.store.dedupeCount(), dedupeBefore)
+
+  h.engine.dispose()
+})
+
+test('non-owner non-@ thread auto-reply works when allowNonOwner=true and stays strictly out of owner-dm', async () => {
+  const h = makeHarness({ groupReplyMode: 'owner-dm', allowNonOwner: true })
+  await h.init()
+
+  const r1 = await h.engine.handleIncomingMessage(
+    makeMsg({ messageId: 'om_m1', senderOpenId: 'ou_member_x', text: '@_user_1 帮我查下报错', mentions: BOT_MENTION })
+  )
+  assert.equal(r1.reason, 'dispatched')
+  const card1 = h.transport.cardReplies[0]
+  assert.equal(h.transport.sentCards.length, 0)
+
+  // Turn 2: non-owner continues thread without @bot.
+  const r2 = await h.engine.handleIncomingMessage(
+    makeMsg({
+      messageId: 'om_m2',
+      senderOpenId: 'ou_member_x',
+      rootId: 'om_m1',
+      parentId: 'om_m1',
+      threadId: card1.threadId,
+      text: '顺便看下第二行',
+      mentions: []
+    })
+  )
+  assert.equal(r2.reason, 'dispatched')
+  assert.equal(h.webhooks.at(-1)?.sender_role, 'member')
+  assert.equal(h.transport.sentCards.length, 0, 'member non-@ continuation must never leak to owner-dm')
+  h.engine.dispose()
+})

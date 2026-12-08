@@ -1,10 +1,13 @@
 import { gunzipSync } from 'node:zlib'
 import { assert, test } from 'orca/testing'
+import { EXTENDED_API_TENANT_SCOPES } from './bot/mcp-tools'
 import {
   AppRegistrationClient,
   AppRegistrationError,
+  buildGroupMsgScopeUrl,
   buildMinimalAddons,
   buildPrefillUrl,
+  GROUP_MSG_TENANT_SCOPE,
   MINIMAL_TENANT_SCOPES,
   type RegistrationStatus
 } from './lark/app-registration'
@@ -234,5 +237,33 @@ test('prefill link targets the created app and carries only the scope/event sect
   assert.deepEqual(decodeAddons(url.searchParams.get('addons') ?? ''), {
     scopes: { tenant: [...MINIMAL_TENANT_SCOPES], user: [] },
     events: { items: { tenant: ['im.message.receive_v1'], user: [] } }
+  })
+})
+
+test('MINIMAL_TENANT_SCOPES stays 5 items, buildGroupMsgScopeUrl carries im:message.group_msg, and extendedScopesUrl merges all 10 scopes', () => {
+  assert.equal(MINIMAL_TENANT_SCOPES.length, 5)
+  assert.equal(MINIMAL_TENANT_SCOPES.includes(GROUP_MSG_TENANT_SCOPE), false)
+
+  const groupMsgUrl = new URL(buildGroupMsgScopeUrl('https://open.feishu.cn', 'cli_app_grp'))
+  assert.equal(groupMsgUrl.pathname, '/page/launcher')
+  assert.equal(groupMsgUrl.searchParams.get('clientID'), 'cli_app_grp')
+  assert.deepEqual(decodeAddons(groupMsgUrl.searchParams.get('addons') ?? ''), {
+    scopes: { tenant: [GROUP_MSG_TENANT_SCOPE], user: [] }
+  })
+
+  const allExtended = [...EXTENDED_API_TENANT_SCOPES, GROUP_MSG_TENANT_SCOPE]
+  assert.equal(allExtended.length, 10)
+  assert.ok(allExtended.includes('im:resource'))
+  assert.ok(allExtended.includes('contact:contact.base:readonly'))
+  assert.ok(allExtended.includes('contact:department.base:readonly'))
+  assert.ok(allExtended.includes('im:message.group_msg'))
+
+  const extUrl = new URL(
+    buildPrefillUrl('https://open.feishu.cn', 'cli_app_grp', {
+      scopes: { tenant: allExtended, user: [] }
+    })
+  )
+  assert.deepEqual(decodeAddons(extUrl.searchParams.get('addons') ?? ''), {
+    scopes: { tenant: allExtended, user: [] }
   })
 })

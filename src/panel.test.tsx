@@ -534,3 +534,54 @@ test('setup commands quote paths with spaces and quotes so both the shell and Or
     `orca bot tools add "node '/opt/\\$HOME/x/scripts/mcp-bridge.mjs'" --name lark-bridge --bot '豆芽'`
   )
 })
+
+test('panel renders thread auto-reply Switch, both one-click scope links, and 19 MCP tools without errors', async () => {
+  const botPatches: unknown[] = []
+  let state = makeSnapshot(
+    {},
+    {
+      allowGroupThreadWithoutMention: true,
+      groupMsgScopeUrl: 'https://open.feishu.cn/page/launcher?clientID=cli_demo&addons=grp',
+      extendedScopesUrl: 'https://open.feishu.cn/page/launcher?clientID=cli_demo&addons=ext10'
+    }
+  )
+
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state,
+      'bridge.updateBot': ({ patch }) => {
+        botPatches.push(patch)
+        state = makeSnapshot(
+          {},
+          {
+            allowGroupThreadWithoutMention:
+              patch.allowGroupThreadWithoutMention ?? state.bots![0].allowGroupThreadWithoutMention,
+            groupMsgScopeUrl: state.bots![0].groupMsgScopeUrl,
+            extendedScopesUrl: state.bots![0].extendedScopesUrl
+          }
+        )
+        return state
+      }
+    }
+  })
+
+  view = await mount(panel, { host })
+
+  // Groups tab: new Switch + im:message.group_msg one-click link.
+  await view.select({ type: 'Tabs' }, 'groups')
+  assert.ok(view.find({ type: 'Switch', label: '豁免群话题内免 @ 自动续聊' }))
+  assert.ok(view.find({ type: 'Link', text: '一键补开 im:message.group_msg 权限' }))
+  await view.toggle({ label: '豁免群话题内免 @ 自动续聊' })
+  assert.deepEqual(botPatches.at(-1), { allowGroupThreadWithoutMention: false })
+
+  // Config tab: 10-scope link + standalone group_msg link + 19 MCP tools.
+  await view.select({ type: 'Tabs' }, 'config')
+  assert.ok(view.find({ type: 'Link', text: '一键补齐全部 10 项飞书扩展权限' }))
+  assert.ok(view.find({ type: 'Link', text: '仅补开群消息权限（im:message.group_msg）' }))
+  assert.ok(view.find({ text: /全部 19 个 MCP 工具速览/ }))
+  assert.ok(view.find({ text: /通讯录权限范围/ }))
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})

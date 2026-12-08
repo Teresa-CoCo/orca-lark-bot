@@ -6,6 +6,7 @@ import {
   botRouteWebhookKey,
   LEGACY_SECRET_APP_SECRET,
   migrateV1ToV2,
+  parseBotsConfigV2,
   readBotAppSecret,
   stableRouteId
 } from './migration'
@@ -348,4 +349,73 @@ test('BridgeStore caps anchorKeys at 16, isolates multi-bot dedupe, and mirrors 
   assert.equal(saved.anchorKeys?.length, MAX_BINDING_ANCHOR_KEYS)
   assert.equal(saved.anchorKeys?.[0], 'msg:om_8')
   assert.equal(saved.anchorKeys?.at(-1), 'msg:om_23')
+})
+
+test('legacy v2 profile defaults allowGroupThreadWithoutMention to true, botMessageIds caps at 16, and updateBotsConfig is atomic', async () => {
+  const parsed = parseBotsConfigV2(
+    {
+      version: 2,
+      bots: [
+        {
+          id: DEFAULT_FEISHU_BOT_ID,
+          name: 'Legacy Bot',
+          enabled: true,
+          appId: 'cli_legacy',
+          domain: 'https://open.feishu.cn',
+          defaultTargetBot: 'Tim',
+          extraRoutes: [],
+          exemptGroups: [{ chatId: 'oc_1', addedAt: 10 }],
+          allowGroupPrefixWithoutMention: false,
+          groupReplyMode: 'in-place',
+          ownerMode: 'isolated',
+          ownerPairing: {},
+          createdAt: 10,
+          updatedAt: 10
+        }
+      ]
+    },
+    100
+  )
+  assert.ok(parsed)
+  assert.equal(parsed.bots[0].allowGroupThreadWithoutMention, true)
+  assert.equal(parsed.bots[0].exemptGroups[0].chatId, 'oc_1')
+
+  const env = makeEnv()
+  const store = new BridgeStore(env.storage)
+  await store.saveBotsConfig(parsed)
+
+  const binding = await store.upsertBinding({
+    conversationKey: 'conv_bot_msgs',
+    feishuBotId: DEFAULT_FEISHU_BOT_ID,
+    tenantAppScope: 'https://open.feishu.cn|cli_legacy|tim',
+    chatId: 'oc_1',
+    chatType: 'group',
+    threadOrRootId: 'root:om_0',
+    targetBot: 'Tim',
+    lastRequestId: 'req_1',
+    lastMessageId: 'om_0',
+    botMessageIds: Array.from({ length: 20 }, (_, i) => `om_card_${i}`),
+    lastSenderRole: 'owner',
+    createdAt: 1,
+    updatedAt: 50
+  })
+  assert.equal(binding.botMessageIds?.length, MAX_BINDING_ANCHOR_KEYS)
+  assert.equal(binding.botMessageIds?.[0], 'om_card_4')
+  assert.equal(binding.botMessageIds?.at(-1), 'om_card_19')
+  assert.equal(binding.lastSenderRole, 'owner')
+
+  await Promise.all([
+    store.updateBotsConfig((cur) => {
+      if (!cur) return null
+      cur.bots[0].exemptGroups.push({ chatId: 'oc_2', addedAt: 20 })
+      return cur
+    }),
+    store.updateBotsConfig((cur) => {
+      if (!cur) return null
+      cur.bots[0].exemptGroups.push({ chatId: 'oc_3', addedAt: 30 })
+      return cur
+    })
+  ])
+  const finalIds = store.getBotsConfig()!.bots[0].exemptGroups.map((g) => g.chatId)
+  assert.deepEqual(finalIds, ['oc_1', 'oc_2', 'oc_3'])
 })
