@@ -15,6 +15,8 @@ export interface LarkIncomingMessage {
   parentId?: string
   threadId?: string
   senderOpenId: string
+  /** Cross-app identity within the same Feishu tenant (`sender.sender_id.union_id`). */
+  senderUnionId?: string
   senderType: string
   senderName?: string
   messageType: string
@@ -26,6 +28,7 @@ export interface LarkIncomingMessage {
 
 export interface LarkReplyResult {
   messageId: string
+  rootId?: string
   threadId?: string
   repliedInThread: boolean
 }

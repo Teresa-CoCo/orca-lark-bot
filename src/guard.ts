@@ -4,9 +4,12 @@ import { findBotRouteByName } from './routes'
 import type {
   BotRouteEntry,
   ConversationBinding,
+  ExemptGroupEntry,
   FeishuChatType,
+  OwnerMode,
   OwnerPairingState,
-  PendingPairingCode
+  PendingPairingCode,
+  SharedOwnerState
 } from './types'
 
 export const PAIRING_TTL_MS = 10 * 60 * 1000
@@ -174,13 +177,16 @@ export type GuardDecision =
       webhookUrl: string
       promptText: string
       replyInThreadPreferred: boolean
+      senderRole: 'owner' | 'member'
+      /** Set when a shared-mode bot auto-pairs the verified tenant Owner during a group trigger. */
+      autoPairedOwnerState?: OwnerPairingState
     }
   | {
       action: 'pair_success'
       nextOwnerState: OwnerPairingState
       replyText: string
-      /** `code`: a valid `/pair` code; `prebound`: sender matched the one-click creator's open_id. */
-      via: 'code' | 'prebound'
+      /** `code`: a valid `/pair` code; `prebound`: one-click creator open_id; `shared`: cross-bot union_id. */
+      via: 'code' | 'prebound' | 'shared'
     }
   | {
       action: 'reply_only'
@@ -203,6 +209,8 @@ export type GuardDecision =
 export interface GuardContext {
   ownerState: OwnerPairingState
   allowedChatIds: readonly string[]
+  /** Structured exempt group entries (supersedes `allowedChatIds` when provided). */
+  exemptGroups?: readonly ExemptGroupEntry[]
   defaultRoute: BotRouteEntry
   routes: readonly BotRouteEntry[]
   botOpenId?: string
@@ -210,7 +218,33 @@ export interface GuardContext {
   allowGroupPrefixWithoutMention?: boolean
   /** Currently configured Feishu App ID; a pre-bound expected Owner only counts for this app. */
   appId?: string
+  /** `'isolated'` (default) or `'shared'` (recognizes verified tenant Owner via `senderUnionId`). */
+  ownerMode?: OwnerMode
+  /** Cross-bot shared Owner record (verified via `/pair` or one-click prebind on another bot). */
+  sharedOwner?: SharedOwnerState
+  /** Target Orca Bot inherited from an existing thread/topic binding when no `/<BotName>` prefix is given. */
+  inheritedTargetBot?: string
   now: number
+}
+
+function isSharedOwnerMatch(msg: LarkIncomingMessage, ctx: GuardContext): boolean {
+  return Boolean(
+    ctx.ownerMode === 'shared' &&
+      ctx.sharedOwner?.ownerUnionId &&
+      msg.senderUnionId &&
+      msg.senderUnionId === ctx.sharedOwner.ownerUnionId
+  )
+}
+
+function resolveExemptGroup(chatId: string, ctx: GuardContext): ExemptGroupEntry | undefined {
+  if (ctx.exemptGroups) {
+    const found = ctx.exemptGroups.find((g) => g.chatId === chatId)
+    if (found) return found
+  }
+  if (ctx.allowedChatIds.includes(chatId)) {
+    return { chatId, allowNonOwner: false, addedAt: 0 }
+  }
+  return undefined
 }
 
 /**
@@ -261,11 +295,12 @@ function evaluatePairingVerification(
       via: 'code',
       nextOwnerState: {
         ownerOpenId: msg.senderOpenId,
+        ...(msg.senderUnionId ? { ownerUnionId: msg.senderUnionId } : {}),
         ownerDmChatId: msg.chatId,
         pairedAt: now,
         pendingCode: undefined
       },
-      replyText: `配对成功！已将当前飞书账号绑定为本机 Orca Bot 的唯一 Owner。现在可直接私聊发送需求，或在白名单群内 \`@机器人 /${defaultBotName} <需求>\` 触发。`
+      replyText: `配对成功！已将当前飞书账号绑定为本机 Orca Bot 的唯一 Owner。现在可直接私聊发送需求，或在豁免群内直接 \`@机器人 <需求>\`（或 \`@机器人 /${defaultBotName} <需求>\`）触发。`
     }
   }
   const nextAttempts = pending.attempts + 1
@@ -296,6 +331,19 @@ function evaluatePairingVerification(
  */
 function evaluateUnpairedDm(msg: LarkIncomingMessage, ctx: GuardContext): GuardDecision {
   const { ownerState, now, defaultRoute } = ctx
+  if (isSharedOwnerMatch(msg, ctx)) {
+    return {
+      action: 'pair_success',
+      via: 'shared',
+      nextOwnerState: {
+        ownerOpenId: msg.senderOpenId,
+        ownerUnionId: msg.senderUnionId,
+        ownerDmChatId: msg.chatId,
+        pairedAt: now
+      },
+      replyText: `已通过同租户共享 Owner 身份自动完成认主。现在可直接私聊发送需求，或在豁免群内 \`@机器人 <需求>\` 触发 ${defaultRoute.name}。`
+    }
+  }
   const expected = ownerState.expectedOwnerOpenId
   const sameApp = Boolean(expected && ctx.appId && ownerState.expectedOwnerAppId === ctx.appId)
   if (sameApp && msg.senderOpenId === expected) {
@@ -304,10 +352,11 @@ function evaluateUnpairedDm(msg: LarkIncomingMessage, ctx: GuardContext): GuardD
       via: 'prebound',
       nextOwnerState: {
         ownerOpenId: msg.senderOpenId,
+        ...(msg.senderUnionId ? { ownerUnionId: msg.senderUnionId } : {}),
         ownerDmChatId: msg.chatId,
         pairedAt: now
       },
-      replyText: `已自动完成 Owner 认主：你就是一键创建这个飞书机器人的账号。请重新发送你的需求，或在白名单群内 \`@机器人 /${defaultRoute.name} <需求>\` 触发。`
+      replyText: `已自动完成 Owner 认主：你就是一键创建这个飞书机器人的账号。请重新发送你的需求，或在豁免群内 \`@机器人 <需求>\` 触发 ${defaultRoute.name}。`
     }
   }
   const decision = evaluatePairingVerification(msg, ownerState, now, defaultRoute.name)
@@ -321,9 +370,9 @@ function evaluateUnpairedDm(msg: LarkIncomingMessage, ctx: GuardContext): GuardD
 }
 
 /**
- * Evaluates access control, 6-digit DM owner pairing, already-paired `/pair` interception,
- * DM direct passthrough + `/<BotName>` multi-bot routing, and opt-in group allowlist
- * (`@bot /<BotName> ...`, or Owner-only `/<BotName> ...` when `allowGroupPrefixWithoutMention`) rules.
+ * Evaluates access control, 6-digit DM owner pairing, shared union_id owner auto-pairing,
+ * already-paired `/pair` interception, DM direct passthrough + `/<BotName>` multi-bot routing,
+ * and exempt-group direct `@bot` / `/<BotName>` / thread-inherited routing + per-group `allowNonOwner`.
  */
 export function evaluateIncomingMessage(
   msg: LarkIncomingMessage,
@@ -335,9 +384,10 @@ export function evaluateIncomingMessage(
   }
 
   const { ownerState, now, defaultRoute, routes } = ctx
+  const inheritedRoute = ctx.inheritedTargetBot ? findBotRouteByName(routes, ctx.inheritedTargetBot) : undefined
 
   if (msg.chatType === 'p2p') {
-    // Unpaired state: only accept 6-digit pairing code in DM; never wake Bot.
+    // Unpaired state: shared union_id auto-pair, one-click creator prebind, or 6-digit `/pair`.
     if (!ownerState.ownerOpenId) {
       return evaluateUnpairedDm(msg, ctx)
     }
@@ -364,9 +414,9 @@ export function evaluateIncomingMessage(
       }
     }
 
-    // Paired Owner DM: match `/<BotName>` route if present, otherwise route to default `targetBot`.
+    // Paired Owner DM: explicit `/<BotName>` > inherited topic bot > default `targetBot`.
     const routeMatch = extractBotRouteCommand(msg.text, routes)
-    const selectedRoute = routeMatch.matched ? routeMatch.route : defaultRoute
+    const selectedRoute = routeMatch.matched ? routeMatch.route : (inheritedRoute ?? defaultRoute)
     const promptText = routeMatch.matched ? routeMatch.prompt : msg.text.trim()
     if (!promptText) {
       return {
@@ -382,52 +432,91 @@ export function evaluateIncomingMessage(
       targetBot: selectedRoute.name,
       webhookUrl: selectedRoute.webhookUrl,
       promptText,
-      replyInThreadPreferred: Boolean(msg.threadId || msg.rootId)
+      replyInThreadPreferred: Boolean(msg.threadId || msg.rootId || msg.parentId),
+      senderRole: 'owner'
     }
   }
 
-  // Group chat: opt-in allowlist + (@bot | Owner prefix-only opt-in) + `/<BotName>` route prefix + owner check.
-  if (!ctx.allowedChatIds.includes(msg.chatId)) {
+  // Group chat: only exempt (allowlisted) groups are ever processed; all other groups stay silent.
+  const exemptEntry = resolveExemptGroup(msg.chatId, ctx)
+  if (!exemptEntry) {
     return { action: 'ignore', reason: 'group_not_allowed' }
   }
 
   const mentioned = messageMentionsBot(msg, ctx.botOpenId)
-  // Bare-prefix routing needs the original text itself to start with `/<BotName>`: stripping
-  // other people's leading mentions would turn `@Alice /Rotta ...` into a bot command.
-  const routeMatch = extractBotRouteCommand(msg.text, routes, { stripMentions: mentioned })
-  if (!routeMatch.matched) {
-    return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
-  }
-  if (!mentioned) {
-    // Without @bot only the paired Owner may trigger (when opted in); everyone else is ignored
-    // silently so the bot never replies to ordinary group chatter.
-    const isOwner = Boolean(ownerState.ownerOpenId) && msg.senderOpenId === ownerState.ownerOpenId
+  const sharedMatch = isSharedOwnerMatch(msg, ctx)
+  const isOwner = (Boolean(ownerState.ownerOpenId) && msg.senderOpenId === ownerState.ownerOpenId) || sharedMatch
+
+  let selectedRoute: BotRouteEntry
+  let promptText: string
+  let explicitPrefix = false
+
+  if (mentioned) {
+    // Branch A: verified `@bot` in an exempt group.
+    // Explicit `/<BotName>` overrides; otherwise inherit thread's targetBot or use defaultTargetBot directly.
+    const routeMatch = extractBotRouteCommand(msg.text, routes, { stripMentions: true })
+    if (routeMatch.matched) {
+      selectedRoute = routeMatch.route
+      promptText = routeMatch.prompt
+      explicitPrefix = true
+    } else {
+      selectedRoute = inheritedRoute ?? defaultRoute
+      promptText = stripLeadingMentions(msg.text)
+    }
+  } else {
+    // Branch B: no `@bot`. Only paired/shared Owner with `allowGroupPrefixWithoutMention` and raw `/<BotName>`.
     if (!ctx.allowGroupPrefixWithoutMention || !isOwner) {
       return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
     }
+    const routeMatch = extractBotRouteCommand(msg.text, routes, { stripMentions: false })
+    if (!routeMatch.matched) {
+      return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
+    }
+    selectedRoute = routeMatch.route
+    promptText = routeMatch.prompt
+    explicitPrefix = true
   }
 
-  if (!ownerState.ownerOpenId || msg.senderOpenId !== ownerState.ownerOpenId) {
+  // Sender authorization: Owner always allowed; non-Owner only when explicitly enabled per group AND via @bot.
+  let senderRole: 'owner' | 'member'
+  if (isOwner) {
+    senderRole = 'owner'
+  } else if (mentioned && exemptEntry.allowNonOwner === true) {
+    senderRole = 'member'
+  } else {
     return {
       action: 'reply_only',
       reason: 'unauthorized_sender',
-      replyText: `仅已配对的本机 Owner 可在白名单群内通过 \`@机器人 /${routeMatch.route.name}\` 唤醒 Orca Bot。`
+      replyText: `仅已配对的本机 Owner 可在豁免群内唤醒 ${selectedRoute.name}（如需允许群成员 @触发，请在 Orca 面板为本群开启权限）。`
     }
   }
 
-  if (!routeMatch.prompt) {
+  if (!promptText) {
     return {
       action: 'reply_only',
       reason: 'empty_prompt',
-      replyText: `请在 \`/${routeMatch.route.name}\` 后附带具体任务内容，例如：\`${mentioned ? '@机器人 ' : ''}/${routeMatch.route.name} 帮我看下当前分支改动\`。`
+      replyText: explicitPrefix
+        ? `请在 \`/${selectedRoute.name}\` 后附带具体任务内容，例如：\`${mentioned ? '@机器人 ' : ''}/${selectedRoute.name} 帮我看下当前分支改动\`。`
+        : '请在 `@机器人` 后附带具体任务内容，例如：`@机器人 帮我看下当前分支改动`。'
     }
   }
 
+  const autoPairedOwnerState: OwnerPairingState | undefined =
+    !ownerState.ownerOpenId && sharedMatch
+      ? {
+          ownerOpenId: msg.senderOpenId,
+          ownerUnionId: msg.senderUnionId,
+          pairedAt: now
+        }
+      : undefined
+
   return {
     action: 'dispatch',
-    targetBot: routeMatch.route.name,
-    webhookUrl: routeMatch.route.webhookUrl,
-    promptText: routeMatch.prompt,
-    replyInThreadPreferred: true
+    targetBot: selectedRoute.name,
+    webhookUrl: selectedRoute.webhookUrl,
+    promptText,
+    replyInThreadPreferred: true,
+    senderRole,
+    ...(autoPairedOwnerState ? { autoPairedOwnerState } : {})
   }
 }

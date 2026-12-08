@@ -2,6 +2,7 @@ import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { BotDispatchOptions, BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
 import type { LarkIncomingMessage, LarkMessageItem } from './lark/types'
 import { evaluateIncomingMessage } from './guard'
+import { FeishuDirectTransport, parseFeishuReceiveEvent } from './lark/feishu-transport'
 import {
   BARE_FORWARD_TASK,
   OWNER_REQUEST_HEADER,
@@ -507,4 +508,243 @@ test('sync: owner-dm late results stay in the Owner DM and clear a pending timeo
   assert.equal(refused.ok, false)
   assert.equal(refused.code, 'forbidden')
   assert.deepEqual(worker.refusals, [])
+})
+
+test('exempt groups: direct @bot hits default bot, /<BotName> overrides, thread inherits bot, and per-group allowNonOwner gates members', () => {
+  const routes = [
+    { name: 'Tim', webhookUrl: 'https://w/tim', isDefault: true },
+    { name: 'Coder', webhookUrl: 'https://w/coder', isDefault: false }
+  ]
+  const baseCtx = {
+    ownerState: { ownerOpenId: 'ou_owner', ownerUnionId: 'on_owner' },
+    allowedChatIds: [] as string[],
+    exemptGroups: [
+      { chatId: 'oc_strict', name: 'Strict', allowNonOwner: false, addedAt: 1 },
+      { chatId: 'oc_open', name: 'Open Team', allowNonOwner: true, addedAt: 2 }
+    ],
+    defaultRoute: routes[0],
+    routes,
+    botOpenId: 'ou_bot_demo',
+    allowGroupPrefixWithoutMention: true,
+    now: 1000
+  }
+
+  // 1. Direct @bot without /<BotName> hits default bot Tim.
+  const direct = evaluateIncomingMessage(
+    msg({ chatId: 'oc_strict', text: '@_user_1 总结今天的变更', mentions: BOT_MENTION }),
+    baseCtx
+  )
+  assert.equal(direct.action, 'dispatch')
+  assert.equal(direct.targetBot, 'Tim')
+  assert.equal(direct.promptText, '总结今天的变更')
+  assert.equal(direct.senderRole, 'owner')
+  assert.equal(direct.replyInThreadPreferred, true)
+
+  // 2. Explicit /<BotName> overrides default bot.
+  const override = evaluateIncomingMessage(
+    msg({ chatId: 'oc_strict', text: '@_user_1 /coder 跑单测', mentions: BOT_MENTION }),
+    baseCtx
+  )
+  assert.equal(override.action, 'dispatch')
+  assert.equal(override.targetBot, 'Coder')
+  assert.equal(override.promptText, '跑单测')
+
+  // 3. Inside an existing thread without /<BotName>, inherits thread's original targetBot.
+  const inherited = evaluateIncomingMessage(
+    msg({ chatId: 'oc_strict', threadId: 'omt_1', text: '@_user_1 再查一下日志', mentions: BOT_MENTION }),
+    { ...baseCtx, inheritedTargetBot: 'Coder' }
+  )
+  assert.equal(inherited.action, 'dispatch')
+  assert.equal(inherited.targetBot, 'Coder')
+  assert.equal(inherited.promptText, '再查一下日志')
+
+  // 4. Non-exempt group stays silently ignored even with @bot.
+  const unlisted = evaluateIncomingMessage(
+    msg({ chatId: 'oc_random', text: '@_user_1 你好', mentions: BOT_MENTION }),
+    baseCtx
+  )
+  assert.deepEqual(unlisted, { action: 'ignore', reason: 'group_not_allowed' })
+
+  // 5. Strict exempt group (allowNonOwner: false) rejects non-owner @bot.
+  const rejectedMember = evaluateIncomingMessage(
+    msg({ chatId: 'oc_strict', senderOpenId: 'ou_member', text: '@_user_1 帮我查下', mentions: BOT_MENTION }),
+    baseCtx
+  )
+  assert.equal(rejectedMember.action, 'reply_only')
+  assert.equal(rejectedMember.reason, 'unauthorized_sender')
+
+  // 6. Open exempt group (allowNonOwner: true) allows non-owner @bot with senderRole='member'.
+  const allowedMember = evaluateIncomingMessage(
+    msg({ chatId: 'oc_open', senderOpenId: 'ou_member', text: '@_user_1 帮我查下文档', mentions: BOT_MENTION }),
+    baseCtx
+  )
+  assert.equal(allowedMember.action, 'dispatch')
+  assert.equal(allowedMember.targetBot, 'Tim')
+  assert.equal(allowedMember.senderRole, 'member')
+  assert.equal(allowedMember.promptText, '帮我查下文档')
+
+  // 7. Non-owner in open exempt group WITHOUT @bot is STILL silently ignored (even with allowGroupPrefixWithoutMention).
+  const memberNoAt = evaluateIncomingMessage(
+    msg({ chatId: 'oc_open', senderOpenId: 'ou_member', text: '/Tim 偷跑', mentions: [] }),
+    baseCtx
+  )
+  assert.deepEqual(memberNoAt, { action: 'ignore', reason: 'group_missing_mention_or_prefix' })
+
+  // 8. Empty @bot prompt returns empty_prompt hint.
+  const emptyAt = evaluateIncomingMessage(
+    msg({ chatId: 'oc_strict', text: '@_user_1   ', mentions: BOT_MENTION }),
+    baseCtx
+  )
+  assert.equal(emptyAt.action, 'reply_only')
+  assert.equal(emptyAt.reason, 'empty_prompt')
+})
+
+test('shared ownerMode matches verified union_id across Feishu apps while isolated mode stays isolated', () => {
+  const route = { name: 'Susan', webhookUrl: 'https://w/susan', isDefault: true }
+  const sharedOwner = { ownerUnionId: 'on_verified_owner', pairedAt: 500, sourceBotId: 'default' }
+  const dmFromOwnerOnSecondApp = msg({
+    chatId: 'oc_dm_app2',
+    chatType: 'p2p',
+    senderOpenId: 'ou_different_app_open_id',
+    senderUnionId: 'on_verified_owner',
+    text: '你好 Susan'
+  })
+
+  // Isolated mode: does NOT auto-pair despite matching union_id.
+  const isolatedRes = evaluateIncomingMessage(dmFromOwnerOnSecondApp, {
+    ownerState: {},
+    allowedChatIds: [],
+    defaultRoute: route,
+    routes: [route],
+    ownerMode: 'isolated',
+    sharedOwner,
+    now: 2000
+  })
+  assert.equal(isolatedRes.action, 'reply_only')
+  assert.equal(isolatedRes.reason, 'pairing_required')
+
+  // Shared mode + matching union_id: auto-pairs via 'shared'.
+  const sharedRes = evaluateIncomingMessage(dmFromOwnerOnSecondApp, {
+    ownerState: {},
+    allowedChatIds: [],
+    defaultRoute: route,
+    routes: [route],
+    ownerMode: 'shared',
+    sharedOwner,
+    now: 2000
+  })
+  assert.equal(sharedRes.action, 'pair_success')
+  assert.equal(sharedRes.via, 'shared')
+  assert.equal(sharedRes.nextOwnerState.ownerOpenId, 'ou_different_app_open_id')
+  assert.equal(sharedRes.nextOwnerState.ownerUnionId, 'on_verified_owner')
+  assert.equal(sharedRes.nextOwnerState.ownerDmChatId, 'oc_dm_app2')
+
+  // Shared mode + different or missing union_id: falls back to normal pairing.
+  const strangerRes = evaluateIncomingMessage(
+    { ...dmFromOwnerOnSecondApp, senderUnionId: 'on_someone_else' },
+    {
+      ownerState: {},
+      allowedChatIds: [],
+      defaultRoute: route,
+      routes: [route],
+      ownerMode: 'shared',
+      sharedOwner,
+      now: 2000
+    }
+  )
+  assert.equal(strangerRes.action, 'reply_only')
+  assert.equal(strangerRes.reason, 'pairing_required')
+
+  // Shared mode in exempt group before DMing this bot: recognizes owner and returns autoPairedOwnerState.
+  const groupShared = evaluateIncomingMessage(
+    msg({
+      chatId: 'oc_grp',
+      chatType: 'group',
+      senderOpenId: 'ou_different_app_open_id',
+      senderUnionId: 'on_verified_owner',
+      text: '@_user_1 查一下',
+      mentions: BOT_MENTION
+    }),
+    {
+      ownerState: {},
+      allowedChatIds: ['oc_grp'],
+      defaultRoute: route,
+      routes: [route],
+      botOpenId: 'ou_bot_demo',
+      ownerMode: 'shared',
+      sharedOwner,
+      now: 2000
+    }
+  )
+  assert.equal(groupShared.action, 'dispatch')
+  assert.equal(groupShared.senderRole, 'owner')
+  assert.equal(groupShared.autoPairedOwnerState?.ownerOpenId, 'ou_different_app_open_id')
+  assert.equal(groupShared.autoPairedOwnerState?.ownerUnionId, 'on_verified_owner')
+})
+
+test('both transports extract senderUnionId and parse rootId/threadId from reply responses', async () => {
+  // Direct event parser extracts union_id.
+  const parsed = parseFeishuReceiveEvent(
+    JSON.stringify({
+      header: { event_id: 'ev_u', event_type: 'im.message.receive_v1', create_time: '1795666800000' },
+      event: {
+        sender: { sender_id: { open_id: 'ou_1', union_id: 'on_1' }, sender_type: 'user' },
+        message: { message_id: 'om_1', chat_id: 'oc_1', chat_type: 'p2p', message_type: 'text', content: '{"text":"hi"}' }
+      }
+    })
+  )
+  assert.equal(parsed?.senderUnionId, 'on_1')
+
+  // Direct transport replyCard returns rootId and threadId.
+  const direct = new FeishuDirectTransport({
+    appId: 'cli_x',
+    appSecret: 'sec_x',
+    domain: 'https://open.feishu.cn',
+    fetchImpl: (async (url: string | URL) => {
+      if (String(url).endsWith('/tenant_access_token/internal')) {
+        return new Response(JSON.stringify({ code: 0, tenant_access_token: 't-1', expire: 7200 }))
+      }
+      return new Response(
+        JSON.stringify({ code: 0, data: { message_id: 'om_card_1', root_id: 'om_1', thread_id: 'omt_1' } })
+      )
+    }) as typeof fetch
+  })
+  const directReply = await direct.replyCard({ messageId: 'om_1', card: {}, replyInThread: true })
+  assert.equal(directReply.messageId, 'om_card_1')
+  assert.equal(directReply.rootId, 'om_1')
+  assert.equal(directReply.threadId, 'omt_1')
+
+  // Node SDK transport extracts union_id and returns rootId/threadId.
+  let handler: ((data: unknown) => Promise<void> | void) | undefined
+  class Client {
+    request = async (req: { url: string }) => {
+      if (req.url === '/open-apis/bot/v3/info') return { code: 0, bot: { open_id: 'ou_bot' } }
+      return { code: 0, data: { message_id: 'om_sdk_card', root_id: 'om_root', thread_id: 'omt_sdk' } }
+    }
+  }
+  class EventDispatcher {
+    register(h: Record<string, (data: unknown) => Promise<void> | void>) {
+      handler = h['im.message.receive_v1']
+      return this
+    }
+  }
+  class WSClient {
+    async start() {}
+  }
+  const sdk = new FeishuNodeSdkTransport(
+    { Client, EventDispatcher, WSClient } as unknown as ConstructorParameters<typeof FeishuNodeSdkTransport>[0],
+    { appId: 'cli_x', appSecret: 'sec_x', domain: 'https://open.feishu.cn' }
+  )
+  let seenMsg: LarkIncomingMessage | undefined
+  await sdk.start((m) => {
+    seenMsg = m
+  })
+  await handler?.({
+    sender: { sender_id: { open_id: 'ou_2', union_id: 'on_2' }, sender_type: 'user' },
+    message: { message_id: 'om_2', chat_id: 'oc_2', chat_type: 'p2p', message_type: 'text', content: '{"text":"yo"}' }
+  })
+  assert.equal(seenMsg?.senderUnionId, 'on_2')
+  const sdkReply = await sdk.replyText({ messageId: 'om_root', text: 'ok', replyInThread: true })
+  assert.equal(sdkReply.rootId, 'om_root')
+  assert.equal(sdkReply.threadId, 'omt_sdk')
 })

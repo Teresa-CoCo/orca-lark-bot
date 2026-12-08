@@ -219,7 +219,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       'im.message.receive_v1': async (data: unknown) => {
         const raw = data as {
           event_id?: string
-          sender?: { sender_id?: { open_id?: string }; sender_type?: string }
+          sender?: { sender_id?: { open_id?: string; union_id?: string }; sender_type?: string }
           message?: {
             message_id?: string
             root_id?: string
@@ -244,6 +244,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
           parentId: msg.parent_id || undefined,
           threadId: msg.thread_id || undefined,
           senderOpenId: raw.sender?.sender_id?.open_id ?? '',
+          senderUnionId: raw.sender?.sender_id?.union_id || undefined,
           senderType: raw.sender?.sender_type ?? 'user',
           messageType: msg.message_type ?? 'text',
           rawContent: msg.content ?? '',
@@ -325,7 +326,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     uuid?: string
   }): Promise<LarkReplyResult> {
     const attempt = async (inThread: boolean, uuid?: string): Promise<LarkReplyResult> => {
-      const res = await this.call<{ message_id?: string; thread_id?: string }>('im.message.reply', {
+      const res = await this.call<{ message_id?: string; root_id?: string; thread_id?: string }>('im.message.reply', {
         method: 'POST',
         url: this.messagePath(params.messageId, '/reply'),
         data: {
@@ -339,7 +340,8 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       if (!data.message_id) throw new Error('Feishu node-sdk im.message.reply returned no message_id')
       return {
         messageId: data.message_id,
-        threadId: data.thread_id,
+        rootId: data.root_id || undefined,
+        threadId: data.thread_id || undefined,
         repliedInThread: inThread
       }
     }

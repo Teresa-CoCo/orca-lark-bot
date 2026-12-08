@@ -161,7 +161,7 @@ export class MockLarkTransport implements LarkTransport {
       threadId,
       uuid: params.uuid
     })
-    return { messageId: replyMessageId, threadId, repliedInThread }
+    return { messageId: replyMessageId, rootId: params.messageId, threadId, repliedInThread }
   }
 
   async patchCard(messageId: string, card: Record<string, unknown>): Promise<void> {
@@ -185,7 +185,7 @@ export class MockLarkTransport implements LarkTransport {
       replyInThread: params.replyInThread,
       uuid: params.uuid
     })
-    return { messageId: replyMessageId, repliedInThread: params.replyInThread }
+    return { messageId: replyMessageId, rootId: params.messageId, repliedInThread: params.replyInThread }
   }
 
   async getMessage(messageId: string): Promise<LarkMessageItem[]> {

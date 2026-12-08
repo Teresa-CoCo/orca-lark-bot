@@ -126,6 +126,7 @@ export function parseFeishuReceiveEvent(rawPayload: Uint8Array | string): LarkIn
     parentId: msg.parent_id || undefined,
     threadId: msg.thread_id || undefined,
     senderOpenId: sender?.sender_id?.open_id ?? '',
+    senderUnionId: sender?.sender_id?.union_id || undefined,
     senderType: sender?.sender_type ?? 'user',
     messageType,
     rawContent,
@@ -531,7 +532,7 @@ export class FeishuDirectTransport implements LarkTransport {
   }): Promise<LarkReplyResult> {
     const endpoint = `/open-apis/im/v1/messages/${encodeURIComponent(params.messageId)}/reply`
     const attempt = async (inThread: boolean, uuid?: string): Promise<LarkReplyResult> => {
-      const data = await this.apiRequest<{ message_id?: string; thread_id?: string }>('POST', endpoint, {
+      const data = await this.apiRequest<{ message_id?: string; root_id?: string; thread_id?: string }>('POST', endpoint, {
         msg_type: params.msgType,
         content: params.content,
         reply_in_thread: inThread,
@@ -540,7 +541,8 @@ export class FeishuDirectTransport implements LarkTransport {
       if (!data.message_id) throw new Error('Feishu reply returned no message_id')
       return {
         messageId: data.message_id,
-        threadId: data.thread_id,
+        rootId: data.root_id || undefined,
+        threadId: data.thread_id || undefined,
         repliedInThread: inThread
       }
     }

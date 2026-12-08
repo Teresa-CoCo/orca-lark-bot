@@ -795,28 +795,33 @@ test('supports /<BotName> case-insensitive multi-bot routing, boundary guards, p
   assert.equal(transport.textReplies.length, repliesBefore)
   assert.equal(dispatched.length, 0)
 
-  // 5. Boundary guards: legacy `/agent` and prefix-colliding `/MyBot2` must NOT trigger in group!
+  // 5. Exempt group direct @bot + boundary guards:
+  //    Without @bot, bare `/agent` or `/MyBot2` is silently ignored; with @bot in an exempt group,
+  //    non-route text goes directly to default bot (`MyBot`) without mis-parsing `/MyBot2` as `/MyBot`.
   await transport.simulateIncoming(
     makeMessage({
-      messageId: 'om_legacy_agent',
+      messageId: 'om_bare_ignored',
       chatId: 'oc_allowed_group',
       chatType: 'group',
       senderOpenId: 'ou_owner_1',
-      text: '@MyBot /agent 旧指令不触发',
-      mentions: [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'MyBot' }]
-    })
-  )
-  await transport.simulateIncoming(
-    makeMessage({
-      messageId: 'om_prefix_collision',
-      chatId: 'oc_allowed_group',
-      chatType: 'group',
-      senderOpenId: 'ou_owner_1',
-      text: '@MyBot /MyBot2 不误匹配',
-      mentions: [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'MyBot' }]
+      text: '/MyBot2 没@不触发',
+      mentions: []
     })
   )
   assert.equal(dispatched.length, 0)
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_exempt_direct_at',
+      chatId: 'oc_allowed_group',
+      chatType: 'group',
+      senderOpenId: 'ou_owner_1',
+      text: '@MyBot /MyBot2 原样交给默认机器人',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'MyBot' }]
+    })
+  )
+  assert.equal(dispatched.length, 1)
+  assert.equal(dispatched[0].payload.target_bot, 'MyBot')
+  assert.equal(dispatched[0].payload.text, '/MyBot2 原样交给默认机器人')
 
   // 6. Listed group with `@bot /<BotName>` from non-owner is rejected without waking Bot.
   await transport.simulateIncoming(
@@ -829,7 +834,7 @@ test('supports /<BotName> case-insensitive multi-bot routing, boundary guards, p
       mentions: [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'MyBot' }]
     })
   )
-  assert.equal(dispatched.length, 0)
+  assert.equal(dispatched.length, 1)
   assert.match(transport.textReplies.at(-1)?.text ?? '', /仅已配对的本机 Owner/)
 
   // 7. Group multi-bot routing: `@bot /coder ...` (case-insensitive) routes to `Coder` webhook & card!
@@ -843,10 +848,10 @@ test('supports /<BotName> case-insensitive multi-bot routing, boundary guards, p
       mentions: [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'MyBot' }]
     })
   )
-  assert.equal(dispatched.length, 1)
-  assert.equal(dispatched[0].payload.target_bot, 'Coder')
-  assert.equal(dispatched[0].payload.text, '帮我排查构建')
-  assert.equal(dispatched[0].webhookUrl, 'https://orca.local/webhook/coder')
+  assert.equal(dispatched.length, 2)
+  assert.equal(dispatched[1].payload.target_bot, 'Coder')
+  assert.equal(dispatched[1].payload.text, '帮我排查构建')
+  assert.equal(dispatched[1].webhookUrl, 'https://orca.local/webhook/coder')
   assert.match(cardText(transport.cardReplies.at(-1)!.card), /Coder/)
 
   // 8. DM multi-bot routing: `/reviewer 审查 PR` routes to `Reviewer`, plain DM routes to default `MyBot`.
@@ -868,20 +873,20 @@ test('supports /<BotName> case-insensitive multi-bot routing, boundary guards, p
       text: '普通私聊默认路由'
     })
   )
-  assert.equal(dispatched.length, 3)
-  assert.equal(dispatched[1].payload.target_bot, 'Reviewer')
-  assert.equal(dispatched[1].payload.text, '审查这个 PR')
-  assert.equal(dispatched[1].webhookUrl, 'https://orca.local/webhook/reviewer')
-  assert.equal(dispatched[2].payload.target_bot, 'MyBot')
-  assert.equal(dispatched[2].payload.text, '普通私聊默认路由')
-  assert.equal(dispatched[2].webhookUrl, 'https://orca.local/webhook/mybot')
+  assert.equal(dispatched.length, 4)
+  assert.equal(dispatched[2].payload.target_bot, 'Reviewer')
+  assert.equal(dispatched[2].payload.text, '审查这个 PR')
+  assert.equal(dispatched[2].webhookUrl, 'https://orca.local/webhook/reviewer')
+  assert.equal(dispatched[3].payload.target_bot, 'MyBot')
+  assert.equal(dispatched[3].payload.text, '普通私聊默认路由')
+  assert.equal(dispatched[3].webhookUrl, 'https://orca.local/webhook/mybot')
   assert.notEqual(
-    dispatched[1].payload.conversation_key,
     dispatched[2].payload.conversation_key,
+    dispatched[3].payload.conversation_key,
     'different target bots in same DM keep isolated conversation keys'
   )
 
-  const pendingReqId = dispatched[0].payload.request_id
+  const pendingReqId = dispatched[1].payload.request_id
 
   // 9. Restart past deadline auto-reconciles in-flight request to timeout -> posted.
   await worker1.deactivate()
