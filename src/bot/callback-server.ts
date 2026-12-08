@@ -370,7 +370,8 @@ export class LocalCallbackServer {
         resultPayload = await executeOpenApiMcpTool(
           toolName,
           args,
-          this.handlers.openApiProvider ?? EMPTY_OPENAPI_PROVIDER
+          this.handlers.openApiProvider ?? EMPTY_OPENAPI_PROVIDER,
+          { orcaSessionIdHint }
         )
       } else {
         return {

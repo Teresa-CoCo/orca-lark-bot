@@ -1,15 +1,16 @@
 import { createHash, randomInt } from 'node:crypto'
 import type { LarkIncomingMessage } from './lark/types'
 import { findBotRouteByName } from './routes'
-import type {
-  BotRouteEntry,
-  ConversationBinding,
-  ExemptGroupEntry,
-  FeishuChatType,
-  OwnerMode,
-  OwnerPairingState,
-  PendingPairingCode,
-  SharedOwnerState
+import {
+  DEFAULT_FEISHU_BOT_ID,
+  type BotRouteEntry,
+  type ConversationBinding,
+  type ExemptGroupEntry,
+  type FeishuChatType,
+  type OwnerMode,
+  type OwnerPairingState,
+  type PendingPairingCode,
+  type SharedOwnerState
 } from './types'
 
 export const PAIRING_TTL_MS = 10 * 60 * 1000
@@ -178,6 +179,8 @@ export type GuardDecision =
       promptText: string
       replyInThreadPreferred: boolean
       senderRole: 'owner' | 'member'
+      /** True when dispatched via exempt-group non-@ thread auto-reply (Branch C). */
+      viaGroupThreadAutoReply?: boolean
       /** Set when a shared-mode bot auto-pairs the verified tenant Owner during a group trigger. */
       autoPairedOwnerState?: OwnerPairingState
     }
@@ -203,7 +206,14 @@ export type GuardDecision =
     }
   | {
       action: 'ignore'
-      reason: 'non_user_sender' | 'group_not_allowed' | 'group_missing_mention_or_prefix'
+      reason:
+        | 'non_user_sender'
+        | 'group_not_allowed'
+        | 'group_missing_mention_or_prefix'
+        | 'group_mentions_other'
+        | 'group_thread_owned_by_other_bot'
+        | 'group_thread_auto_reply_unauthorized'
+        | 'group_thread_empty_message'
     }
 
 export interface GuardContext {
@@ -216,6 +226,12 @@ export interface GuardContext {
   botOpenId?: string
   /** Lets the paired Owner trigger `/<BotName>` in allowed groups without @bot (opt-in). */
   allowGroupPrefixWithoutMention?: boolean
+  /** Default true (`!== false`): continue exempt-group threads without re-@mentioning the bot. */
+  allowGroupThreadWithoutMention?: boolean
+  /** Whether this bot won multi-bot thread arbitration for a non-@ group thread reply. */
+  matchedThreadForAutoReply?: boolean
+  /** Whether another eligible Feishu bot owns this group thread/reply target. */
+  threadOwnedByOtherBot?: boolean
   /** Currently configured Feishu App ID; a pre-bound expected Owner only counts for this app. */
   appId?: string
   /** `'isolated'` (default) or `'shared'` (recognizes verified tenant Owner via `senderUnionId`). */
@@ -225,6 +241,152 @@ export interface GuardContext {
   /** Target Orca Bot inherited from an existing thread/topic binding when no `/<BotName>` prefix is given. */
   inheritedTargetBot?: string
   now: number
+}
+
+export interface GroupThreadArbitrationResult {
+  binding: ConversationBinding
+  matchKind: 'parent_outbound' | 'parent_legacy' | 'topic_latest'
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function postHasAtAll(rawContent: string): boolean {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawContent)
+  } catch {
+    return false
+  }
+  if (!isPlainRecord(parsed)) return false
+  const blocks: unknown[] = []
+  if (Array.isArray(parsed.content)) {
+    blocks.push(parsed.content)
+  } else {
+    for (const val of Object.values(parsed)) {
+      if (isPlainRecord(val) && Array.isArray(val.content)) {
+        blocks.push(val.content)
+      }
+    }
+  }
+  for (const content of blocks) {
+    if (!Array.isArray(content)) continue
+    for (const line of content) {
+      if (!Array.isArray(line)) continue
+      for (const node of line) {
+        if (!isPlainRecord(node) || node.tag !== 'at') continue
+        const uid = typeof node.user_id === 'string' ? node.user_id : typeof node.userId === 'string' ? node.userId : ''
+        if (uid.trim().toLowerCase() === 'all') return true
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * In the `!mentioned` (did not @this bot) branch, detects whether the message explicitly @mentions
+ * someone else or @all (`@_all` / `@all` / post `{ tag: 'at', user_id: 'all' }`).
+ * Also conservatively returns `true` whenever `msg.mentions` is non-empty (including when
+ * `botOpenId` is not yet known), so the bot yields instead of hijacking mentions to others.
+ */
+export function hasOtherMentionOrAll(msg: LarkIncomingMessage): boolean {
+  if (msg.mentions && msg.mentions.length > 0) return true
+  if (/(?:^|[\s\u3000])@(?:_all|all)(?=$|[\s\u3000，。!！?？:：;；,])/i.test(msg.text)) return true
+  if (msg.messageType === 'post' && msg.rawContent && postHasAtAll(msg.rawContent)) return true
+  return false
+}
+
+function compareBindingsDesc(a: ConversationBinding, b: ConversationBinding): number {
+  if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
+  if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt
+  const botA = a.feishuBotId ?? DEFAULT_FEISHU_BOT_ID
+  const botB = b.feishuBotId ?? DEFAULT_FEISHU_BOT_ID
+  if (botA !== botB) return botA < botB ? -1 : 1
+  if (a.conversationKey !== b.conversationKey) return a.conversationKey < b.conversationKey ? -1 : 1
+  return 0
+}
+
+function bindingMatchesAnyAnchor(binding: ConversationBinding, anchors: readonly string[]): boolean {
+  for (const anchor of anchors) {
+    if (!anchor) continue
+    if (binding.threadOrRootId === anchor) return true
+    if (binding.anchorKeys?.includes(anchor)) return true
+    if (anchor.startsWith('thread:') && binding.threadId && `thread:${binding.threadId}` === anchor) {
+      return true
+    }
+    if (anchor.startsWith('root:') && binding.rootMessageId && `root:${binding.rootMessageId}` === anchor) {
+      return true
+    }
+    if (anchor.startsWith('msg:')) {
+      const id = anchor.slice(4)
+      if (binding.lastMessageId === id || binding.rootMessageId === id) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * Deterministic 3-tier total-order arbitration across all eligible Feishu bots in the same group:
+ * - Tier 1 (`parent_outbound`): `msg.parentId` matches a bot's own recorded outbound `botMessageIds`.
+ * - Tier 2 (`parent_legacy`): `msg.parentId && msg.parentId !== msg.rootId` matches `lastMessageId`
+ *   or a pre-upgrade `anchorKeys` entry belonging exclusively to a single Feishu bot.
+ * - Tier 3 (`topic_latest`): any binding matching `[thread:..., root:..., msg:rootId, msg:parentId]`
+ *   ordered by `updatedAt` desc (with total-order tie-breakers).
+ */
+export function resolveGroupThreadArbitration(
+  msg: LarkIncomingMessage,
+  chatBindings: readonly ConversationBinding[],
+  eligibleBotIds: ReadonlySet<string>
+): GroupThreadArbitrationResult | null {
+  if (!msg.threadId && !msg.rootId && !msg.parentId) return null
+
+  const candidates = chatBindings
+    .filter((b) => b.chatId === msg.chatId && eligibleBotIds.has(b.feishuBotId ?? DEFAULT_FEISHU_BOT_ID))
+    .sort(compareBindingsDesc)
+
+  if (candidates.length === 0) return null
+
+  // Tier 1: exact reply to an outbound message sent by a specific bot (safe even when parentId === rootId).
+  if (msg.parentId) {
+    const tier1 = candidates.filter((b) => b.botMessageIds?.includes(msg.parentId!))
+    if (tier1.length > 0) {
+      return { binding: tier1[0], matchKind: 'parent_outbound' }
+    }
+  }
+
+  // Tier 2: explicit reply to a non-root child message (excludes normal Feishu topic replies where parentId === rootId).
+  if (msg.parentId && msg.parentId !== msg.rootId) {
+    const tier2a = candidates.filter((b) => b.lastMessageId === msg.parentId)
+    if (tier2a.length > 0) {
+      return { binding: tier2a[0], matchKind: 'parent_legacy' }
+    }
+    const parentAnchor = `msg:${msg.parentId}`
+    const tier2b = candidates.filter((b) => b.anchorKeys?.includes(parentAnchor))
+    if (tier2b.length > 0) {
+      const owners = new Set(tier2b.map((b) => b.feishuBotId ?? DEFAULT_FEISHU_BOT_ID))
+      if (owners.size === 1) {
+        return { binding: tier2b[0], matchKind: 'parent_legacy' }
+      }
+    }
+  }
+
+  // Tier 3: latest active bot in this group thread/topic.
+  const anchors: string[] = []
+  if (msg.threadId) anchors.push(`thread:${msg.threadId}`)
+  if (msg.rootId) {
+    anchors.push(`root:${msg.rootId}`)
+    anchors.push(`msg:${msg.rootId}`)
+  }
+  if (msg.parentId) anchors.push(`msg:${msg.parentId}`)
+
+  const tier3 = candidates.find((b) => bindingMatchesAnyAnchor(b, anchors))
+  if (tier3) {
+    return { binding: tier3, matchKind: 'topic_latest' }
+  }
+  return null
 }
 
 function isSharedOwnerMatch(msg: LarkIncomingMessage, ctx: GuardContext): boolean {
@@ -450,6 +612,7 @@ export function evaluateIncomingMessage(
   let selectedRoute: BotRouteEntry
   let promptText: string
   let explicitPrefix = false
+  let viaGroupThreadAutoReply = false
 
   if (mentioned) {
     // Branch A: verified `@bot` in an exempt group.
@@ -464,24 +627,58 @@ export function evaluateIncomingMessage(
       promptText = stripLeadingMentions(msg.text)
     }
   } else {
-    // Branch B: no `@bot`. Only paired/shared Owner with `allowGroupPrefixWithoutMention` and raw `/<BotName>`.
-    if (!ctx.allowGroupPrefixWithoutMention || !isOwner) {
-      return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
+    // Branch B: no `@bot`, paired/shared Owner with `allowGroupPrefixWithoutMention` and raw `/<BotName>`.
+    const prefixMatch =
+      ctx.allowGroupPrefixWithoutMention && isOwner
+        ? extractBotRouteCommand(msg.text, routes, { stripMentions: false })
+        : null
+    if (prefixMatch?.matched) {
+      selectedRoute = prefixMatch.route
+      promptText = prefixMatch.prompt
+      explicitPrefix = true
+    } else {
+      // Branch C: exempt-group thread auto-reply without `@bot`.
+      if (!(msg.threadId || msg.rootId || msg.parentId)) {
+        return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
+      }
+      if (ctx.allowGroupThreadWithoutMention === false) {
+        return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
+      }
+      if (hasOtherMentionOrAll(msg)) {
+        return { action: 'ignore', reason: 'group_mentions_other' }
+      }
+      if (ctx.threadOwnedByOtherBot) {
+        return { action: 'ignore', reason: 'group_thread_owned_by_other_bot' }
+      }
+      if (!ctx.matchedThreadForAutoReply) {
+        return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
+      }
+      if (!isOwner && exemptEntry.allowNonOwner !== true) {
+        // Non-owner in a non-allowNonOwner exempt group without @bot: strictly silent ignore.
+        return { action: 'ignore', reason: 'group_thread_auto_reply_unauthorized' }
+      }
+      const threadRouteMatch = extractBotRouteCommand(msg.text, routes, { stripMentions: false })
+      if (threadRouteMatch.matched) {
+        selectedRoute = threadRouteMatch.route
+        promptText = threadRouteMatch.prompt
+        explicitPrefix = true
+      } else {
+        selectedRoute = inheritedRoute ?? defaultRoute
+        promptText = msg.text.trim()
+      }
+      if (!promptText) {
+        return { action: 'ignore', reason: 'group_thread_empty_message' }
+      }
+      viaGroupThreadAutoReply = true
     }
-    const routeMatch = extractBotRouteCommand(msg.text, routes, { stripMentions: false })
-    if (!routeMatch.matched) {
-      return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
-    }
-    selectedRoute = routeMatch.route
-    promptText = routeMatch.prompt
-    explicitPrefix = true
   }
 
-  // Sender authorization: Owner always allowed; non-Owner only when explicitly enabled per group AND via @bot.
+  // Sender authorization: Owner always allowed; non-Owner only when explicitly enabled per group
+  // (either via `@bot` in Branch A, or continuing a matched thread in Branch C).
   let senderRole: 'owner' | 'member'
   if (isOwner) {
     senderRole = 'owner'
-  } else if (mentioned && exemptEntry.allowNonOwner === true) {
+  } else if ((mentioned || viaGroupThreadAutoReply) && exemptEntry.allowNonOwner === true) {
     senderRole = 'member'
   } else {
     return {
@@ -517,6 +714,7 @@ export function evaluateIncomingMessage(
     promptText,
     replyInThreadPreferred: true,
     senderRole,
+    ...(viaGroupThreadAutoReply ? { viaGroupThreadAutoReply: true } : {}),
     ...(autoPairedOwnerState ? { autoPairedOwnerState } : {})
   }
 }

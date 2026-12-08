@@ -9,6 +9,7 @@ import {
   evaluateNotifyTarget,
   generatePairingCode,
   parseAllowedChatIds,
+  resolveGroupThreadArbitration,
   type NotifyTargetDecision
 } from './guard'
 import { buildNoticeCard, buildNotifyCard, buildStageCard, type BuildProgressCardParams } from './lark/cards'
@@ -56,12 +57,14 @@ export interface BotEngineConfig {
   extraRoutes: FeishuBotRouteMeta[]
   exemptGroups: ExemptGroupEntry[]
   allowGroupPrefixWithoutMention: boolean
+  allowGroupThreadWithoutMention?: boolean
   groupReplyMode: GroupReplyMode
   ownerMode: OwnerMode
   transport: LarkTransport | null
   connection: ConnectionSnapshot
   registration: AppRegistrationSnapshot
   extendedScopesUrl?: string
+  groupMsgScopeUrl?: string
 }
 
 export interface BridgeEngineOptions {
@@ -317,6 +320,7 @@ export class BridgeEngine {
         .map((r) => ({ id: r.name.toLowerCase(), name: r.name, webhookPreview: maskWebhookUrl(r.webhookUrl) })),
       exemptGroups: allowedIds.map((chatId) => ({ chatId, allowNonOwner: false, addedAt: 0 })),
       allowGroupPrefixWithoutMention: settings.allowGroupPrefixWithoutMention,
+      allowGroupThreadWithoutMention: true,
       groupReplyMode: settings.groupReplyMode,
       ownerMode: 'isolated',
       transport: this.getTransport(),
@@ -465,12 +469,14 @@ export class BridgeEngine {
       extraRoutes: bot.extraRoutes.map((r) => ({ ...r })),
       exemptGroups: bot.exemptGroups.map((g) => ({ ...g })),
       allowGroupPrefixWithoutMention: bot.allowGroupPrefixWithoutMention,
+      allowGroupThreadWithoutMention: bot.allowGroupThreadWithoutMention !== false,
       groupReplyMode: bot.groupReplyMode,
       ownerMode: bot.ownerMode,
       ownerPairing: maskOwner(this.store.getOwnerState(bot.id)),
       connection: { ...bot.connection, botOpenId: maskFeishuId(bot.connection.botOpenId) },
       registration: bot.registration,
-      ...(bot.extendedScopesUrl ? { extendedScopesUrl: bot.extendedScopesUrl } : {})
+      ...(bot.extendedScopesUrl ? { extendedScopesUrl: bot.extendedScopesUrl } : {}),
+      ...(bot.groupMsgScopeUrl ? { groupMsgScopeUrl: bot.groupMsgScopeUrl } : {})
     }))
 
     const primarySnap = botSnapshots.find((b) => b.id === primary.id) ?? botSnapshots[0]
@@ -492,6 +498,7 @@ export class BridgeEngine {
       allowedChatIds: primarySnap.exemptGroups.map((g) => g.chatId),
       requestTimeoutSec: this.resolveRequestTimeoutSec(),
       allowGroupPrefixWithoutMention: primarySnap.allowGroupPrefixWithoutMention,
+      allowGroupThreadWithoutMention: primarySnap.allowGroupThreadWithoutMention,
       groupReplyMode: primarySnap.groupReplyMode,
       ownerPairing: primarySnap.ownerPairing,
       registration: primarySnap.registration,
@@ -588,8 +595,9 @@ export class BridgeEngine {
     const conn = bot.connection
     const done = (result: IncomingResult) => ({ completion: Promise.resolve(result) })
 
-    // Guard evaluation, persistent message_id dedupe and owner-state writes run as ONE serialized
-    // step, so concurrent `/pair` attempts never share a stale attempt counter.
+    // Guard evaluation, multi-bot thread arbitration, persistent message_id dedupe, owner-state
+    // writes, and binding upsert all run as ONE serialized step so concurrent multi-bot deliveries
+    // or `/pair` attempts never observe stale bindings or stale attempt counters.
     const gate = await this.serializeGuard(async () => {
       const ownerState = this.store.getOwnerState(feishuBotId)
       const sharedOwner = this.store.getSharedOwner()
@@ -598,6 +606,32 @@ export class BridgeEngine {
         lookupAnchors.length > 0
           ? this.store.findBindingByAnchors({ feishuBotId, chatId: msg.chatId, anchors: lookupAnchors })
           : undefined
+
+      // Multi-bot deterministic thread arbitration for group messages.
+      let matchedThreadForAutoReply = false
+      let threadOwnedByOtherBot = false
+      let ownArbitrationBinding: ConversationBinding | undefined
+      if (msg.chatType === 'group' && lookupAnchors.length > 0) {
+        const eligibleBotIds = new Set(
+          this.listAllBotConfigs()
+            .filter((b) => b.enabled && b.exemptGroups.some((g) => g.chatId === msg.chatId))
+            .map((b) => b.id)
+        )
+        if (bot.enabled && bot.exemptGroups.some((g) => g.chatId === msg.chatId)) {
+          eligibleBotIds.add(bot.id)
+        }
+        const chatBindings = this.store.listBindingsForChat(msg.chatId)
+        const arbitration = resolveGroupThreadArbitration(msg, chatBindings, eligibleBotIds)
+        if (arbitration) {
+          const winnerBotId = arbitration.binding.feishuBotId ?? DEFAULT_FEISHU_BOT_ID
+          if (winnerBotId === bot.id) {
+            matchedThreadForAutoReply = true
+            ownArbitrationBinding = arbitration.binding
+          } else {
+            threadOwnedByOtherBot = true
+          }
+        }
+      }
 
       const decision = evaluateIncomingMessage(msg, {
         ownerState,
@@ -608,9 +642,12 @@ export class BridgeEngine {
         botOpenId: conn.botOpenId,
         appId: bot.appId,
         allowGroupPrefixWithoutMention: bot.allowGroupPrefixWithoutMention,
+        allowGroupThreadWithoutMention: bot.allowGroupThreadWithoutMention !== false,
+        matchedThreadForAutoReply,
+        threadOwnedByOtherBot,
         ownerMode: bot.ownerMode,
         sharedOwner,
-        inheritedTargetBot: topicMatchAnyBot?.targetBot,
+        inheritedTargetBot: ownArbitrationBinding?.targetBot ?? topicMatchAnyBot?.targetBot,
         now: currentNow
       })
       // Ignored messages (e.g. ordinary group chatter delivered via `im:message.group_msg`)
@@ -620,20 +657,31 @@ export class BridgeEngine {
         return { decision, ownerState, claimed: false }
       }
       if (decision.action === 'dispatch') {
+        // Safety invariant for non-@ group thread auto-replies: if another bot already accepted
+        // this exact messageId (e.g. mid-flight config toggle or clock skew), yield silently.
+        if (decision.viaGroupThreadAutoReply && this.store.findBotHandlingMessage(msg.messageId, bot.id)) {
+          return {
+            decision: { action: 'ignore' as const, reason: 'group_thread_owned_by_other_bot' as const },
+            ownerState,
+            claimed: false
+          }
+        }
         if (decision.autoPairedOwnerState) {
           await this.store.saveOwnerState(decision.autoPairedOwnerState, feishuBotId)
         }
         const effectiveOwner = decision.autoPairedOwnerState ?? ownerState
         // Look up an existing topic binding matching this message's anchors and resolved targetBot.
         const matchedBinding =
-          lookupAnchors.length > 0
-            ? this.store.findBindingByAnchors({
-                feishuBotId,
-                chatId: msg.chatId,
-                anchors: lookupAnchors,
-                targetBot: decision.targetBot
-              })
-            : undefined
+          ownArbitrationBinding && ownArbitrationBinding.targetBot.toLowerCase() === decision.targetBot.toLowerCase()
+            ? ownArbitrationBinding
+            : lookupAnchors.length > 0
+              ? this.store.findBindingByAnchors({
+                  feishuBotId,
+                  chatId: msg.chatId,
+                  anchors: lookupAnchors,
+                  targetBot: decision.targetBot
+                })
+              : undefined
 
         // ONE durable acceptance decision: the request record itself (it carries `message_id`
         // and is part of the duplicate check above). It commits before this guard step ends, so
@@ -659,6 +707,55 @@ export class BridgeEngine {
         await this.store.claimMessageId(msg.messageId, currentNow, feishuBotId).catch((err) => {
           this.log(`dedupe index write failed for message_id=${msg.messageId} (request record dedupes): ${errText(err)}`)
         })
+
+        // Persist conversation binding atomically inside serializeGuard with monotonic updatedAt
+        // so concurrent multi-bot deliveries always see consistent thread ownership.
+        const existingBinding = accepted.matchedBinding ?? this.store.getBinding(accepted.conv.conversationKey)
+        const newMessageAnchors = [
+          msg.threadId ? `thread:${msg.threadId}` : undefined,
+          msg.rootId ? `root:${msg.rootId}` : undefined,
+          msg.rootId ? `msg:${msg.rootId}` : undefined,
+          msg.parentId ? `msg:${msg.parentId}` : undefined,
+          `msg:${msg.messageId}`,
+          !msg.rootId ? `root:${msg.messageId}` : undefined
+        ]
+        // For a brand-new top-level DM (no thread/root/parent), start fresh topic anchors and clear any
+        // previous topic's orcaChatId so new top-level DMs never accidentally reuse an older topic session,
+        // while keeping the stable DM conversationKey for lark_bridge_notify.
+        const isFreshTopLevelDm = msg.chatType === 'p2p' && !accepted.isThreadFollowUp
+        const nextAnchorKeys = isFreshTopLevelDm
+          ? collectBindingAnchors([], newMessageAnchors)
+          : collectBindingAnchors(existingBinding?.anchorKeys, newMessageAnchors)
+        const nextUpdatedAt = Math.max(existingBinding?.updatedAt ?? 0, currentNow)
+
+        await this.store
+          .upsertBinding({
+            conversationKey: accepted.conv.conversationKey,
+            feishuBotId: bot.id,
+            tenantAppScope: accepted.conv.tenantAppScope,
+            chatId: msg.chatId,
+            chatType: msg.chatType,
+            threadOrRootId:
+              accepted.isThreadFollowUp && existingBinding
+                ? existingBinding.threadOrRootId
+                : accepted.conv.threadOrRootId,
+            targetBot: accepted.record.targetBot,
+            lastRequestId: accepted.record.requestId,
+            lastMessageId: msg.messageId,
+            orcaChatId: isFreshTopLevelDm ? undefined : existingBinding?.orcaChatId,
+            orcaChatBoundAt: isFreshTopLevelDm ? undefined : existingBinding?.orcaChatBoundAt,
+            rootMessageId: isFreshTopLevelDm
+              ? msg.messageId
+              : (existingBinding?.rootMessageId ?? msg.rootId ?? msg.messageId),
+            threadId: isFreshTopLevelDm ? undefined : (msg.threadId ?? existingBinding?.threadId),
+            anchorKeys: nextAnchorKeys,
+            botMessageIds: isFreshTopLevelDm ? undefined : existingBinding?.botMessageIds,
+            lastSenderRole: decision.senderRole,
+            createdAt: existingBinding?.createdAt ?? currentNow,
+            updatedAt: nextUpdatedAt
+          })
+          .catch((err) => this.log(`binding update failed for ${accepted.record.requestId}: ${errText(err)}`))
+
         return { decision, ownerState: effectiveOwner, claimed: true, accepted }
       }
       // Claim first, owner state second: if the owner write fails the claim is rolled back, so
@@ -738,50 +835,9 @@ export class BridgeEngine {
       }
     }
 
-    // Authorized request: its record was durably accepted inside the guard step above.
-    const { record, conv, timeoutMs, isThreadFollowUp, previousRequestId, matchedBinding } = gate.accepted!
-    const { requestId, targetBot } = record
-    const existingBinding = matchedBinding ?? this.store.getBinding(conv.conversationKey)
-
-    const newMessageAnchors = [
-      msg.threadId ? `thread:${msg.threadId}` : undefined,
-      msg.rootId ? `root:${msg.rootId}` : undefined,
-      msg.rootId ? `msg:${msg.rootId}` : undefined,
-      msg.parentId ? `msg:${msg.parentId}` : undefined,
-      `msg:${msg.messageId}`,
-      !msg.rootId ? `root:${msg.messageId}` : undefined
-    ]
-
-    // For a brand-new top-level DM (no thread/root/parent), start fresh topic anchors and clear any
-    // previous topic's orcaChatId so new top-level DMs never accidentally reuse an older topic session,
-    // while keeping the stable DM conversationKey for lark_bridge_notify.
-    const isFreshTopLevelDm = msg.chatType === 'p2p' && !isThreadFollowUp
-    const nextAnchorKeys = isFreshTopLevelDm
-      ? collectBindingAnchors([], newMessageAnchors)
-      : collectBindingAnchors(existingBinding?.anchorKeys, newMessageAnchors)
-
-    await this.store
-      .upsertBinding({
-        conversationKey: conv.conversationKey,
-        feishuBotId: bot.id,
-        tenantAppScope: conv.tenantAppScope,
-        chatId: msg.chatId,
-        chatType: msg.chatType,
-        threadOrRootId: isThreadFollowUp && existingBinding ? existingBinding.threadOrRootId : conv.threadOrRootId,
-        targetBot,
-        lastRequestId: requestId,
-        lastMessageId: msg.messageId,
-        orcaChatId: isFreshTopLevelDm ? undefined : existingBinding?.orcaChatId,
-        orcaChatBoundAt: isFreshTopLevelDm ? undefined : existingBinding?.orcaChatBoundAt,
-        rootMessageId: isFreshTopLevelDm
-          ? msg.messageId
-          : (existingBinding?.rootMessageId ?? msg.rootId ?? msg.messageId),
-        threadId: isFreshTopLevelDm ? undefined : (msg.threadId ?? existingBinding?.threadId),
-        anchorKeys: nextAnchorKeys,
-        createdAt: existingBinding?.createdAt ?? currentNow,
-        updatedAt: currentNow
-      })
-      .catch((err) => this.log(`binding update failed for ${requestId}: ${errText(err)}`))
+    // Authorized request: its record and binding were durably accepted inside the guard step above.
+    const { record, conv, timeoutMs, isThreadFollowUp, previousRequestId } = gate.accepted!
+    const { requestId } = record
     this.emitSnapshot()
 
     const completion = this.prepareAndDispatch({
@@ -926,21 +982,12 @@ export class BridgeEngine {
               repliedInThread: reply.repliedInThread,
               updatedAt: this.now()
             }))
-            // Write back reply anchors (card message_id, root_id, thread_id) to the binding so
-            // subsequent thread replies or card quotes resolve to the exact same conversation.
-            await this.store
-              .updateBinding(conv.conversationKey, (b) => ({
-                ...b,
-                rootMessageId: b.rootMessageId ?? reply.rootId ?? msg.rootId ?? msg.messageId,
-                threadId: reply.threadId ?? b.threadId,
-                anchorKeys: collectBindingAnchors(b.anchorKeys, [
-                  reply.messageId ? `msg:${reply.messageId}` : undefined,
-                  reply.rootId ? `root:${reply.rootId}` : undefined,
-                  reply.rootId ? `msg:${reply.rootId}` : undefined,
-                  reply.threadId ? `thread:${reply.threadId}` : undefined
-                ])
-              }))
-              .catch((err) => this.log(`binding reply-anchor writeback failed for ${requestId}: ${errText(err)}`))
+            // Write back reply anchors (card message_id, root_id, thread_id) and botMessageIds so
+            // subsequent thread replies or card quotes resolve deterministically to this bot.
+            await this.recordOutboundReplyAnchors(conv.conversationKey, reply, {
+              fallbackRootId: msg.rootId ?? msg.messageId,
+              logLabel: `binding reply-anchor writeback for ${requestId}`
+            })
           }
         } catch (err) {
           this.log(`failed sending initial Feishu card for ${requestId}: ${errText(err)}`)
@@ -1163,7 +1210,51 @@ export class BridgeEngine {
     return { accepted: true, sessionReused: false }
   }
 
-  private async bindOrcaChatId(conversationKey: string, orcaChatId: string): Promise<void> {
+  /**
+   * Public wrapper for OpenAPI tools (such as `lark_file_send`) to record outbound message anchors
+   * (`botMessageIds` + `anchorKeys`) onto a non-owner-dm conversation binding.
+   */
+  async recordOutboundAnchors(
+    conversationKey: string,
+    reply: { messageId: string; rootId?: string; threadId?: string }
+  ): Promise<void> {
+    await this.store.load()
+    await this.recordOutboundReplyAnchors(conversationKey, reply, {
+      touchAt: this.now(),
+      logLabel: `external outbound anchor writeback for ${conversationKey}`
+    })
+  }
+
+  /**
+   * Records a bot-sent outbound message's `messageId` / `rootId` / `threadId` onto its binding
+   * (`botMessageIds` + `anchorKeys`), optionally advancing `updatedAt` monotonically.
+   */
+  private async recordOutboundReplyAnchors(
+    conversationKey: string,
+    reply: Pick<LarkReplyResult, 'messageId' | 'rootId' | 'threadId'>,
+    options: { fallbackRootId?: string; touchAt?: number; logLabel: string }
+  ): Promise<void> {
+    if (!reply.messageId && !reply.rootId && !reply.threadId && options.touchAt === undefined) return
+    await this.store
+      .updateBinding(conversationKey, (b) => ({
+        ...b,
+        rootMessageId: b.rootMessageId ?? reply.rootId ?? options.fallbackRootId,
+        threadId: reply.threadId ?? b.threadId,
+        anchorKeys: collectBindingAnchors(b.anchorKeys, [
+          reply.messageId ? `msg:${reply.messageId}` : undefined,
+          reply.rootId ? `root:${reply.rootId}` : undefined,
+          reply.rootId ? `msg:${reply.rootId}` : undefined,
+          reply.threadId ? `thread:${reply.threadId}` : undefined
+        ]),
+        botMessageIds: collectBindingAnchors(b.botMessageIds, [
+          reply.messageId ? reply.messageId : undefined
+        ]),
+        updatedAt: options.touchAt !== undefined ? Math.max(b.updatedAt, options.touchAt) : b.updatedAt
+      }))
+      .catch((err) => this.log(`${options.logLabel} failed: ${errText(err)}`))
+  }
+
+  private async bindOrcaChatId(conversationKey: string, orcaChatId: string, requestId?: string): Promise<void> {
     const boundAt = this.now()
     await this.store
       .updateBinding(conversationKey, (cur) => ({
@@ -1172,6 +1263,11 @@ export class BridgeEngine {
         orcaChatBoundAt: boundAt
       }))
       .catch((err) => this.log(`failed to persist orcaChatId for ${conversationKey}: ${errText(err)}`))
+    if (requestId) {
+      await this.store
+        .updateRequest(requestId, (cur) => (cur.orcaChatId ? cur : { ...cur, orcaChatId }))
+        .catch(() => undefined)
+    }
   }
 
   private async clearOrcaChatId(conversationKey: string): Promise<void> {
@@ -1221,29 +1317,165 @@ export class BridgeEngine {
     try {
       const chatId = await client.resolveChatIdFromWebhookRun({ targetBot, requestId, conversationKey })
       if (!chatId) return false
-      await this.bindOrcaChatId(conversationKey, chatId)
+      await this.bindOrcaChatId(conversationKey, chatId, requestId)
       return true
     } catch {
       return false
     }
   }
 
-  /** Zero-cost fast path from `x-orca-session-id` header hint, plus lazy fallback CLI lookup. */
+  /**
+   * Zero-cost fast path from `x-orca-session-id` header hint, plus lazy fallback CLI lookup.
+   * Always records `orcaChatId` on the request/binding when the header hint is present (even when
+   * `sessionReuseEnabled` is false) so management-action caller authorization can trace session ownership.
+   */
   private async maybeBindSessionFromCallback(
     record: BridgeRequestRecord,
     orcaSessionIdHint?: string
   ): Promise<void> {
+    const hinted = parseOrcaSessionIdHint(orcaSessionIdHint)
+    if (hinted) {
+      if (!record.orcaChatId) {
+        await this.store
+          .updateRequest(record.requestId, (cur) => (cur.orcaChatId ? cur : { ...cur, orcaChatId: hinted }))
+          .catch(() => undefined)
+      }
+      const binding = this.store.getBinding(record.conversationKey)
+      if (binding && !binding.orcaChatId) {
+        await this.bindOrcaChatId(record.conversationKey, hinted)
+      }
+      return
+    }
     if (!this.isSessionReuseEnabled()) return
     const binding = this.store.getBinding(record.conversationKey)
     if (!binding || binding.orcaChatId) return
-
-    const hinted = parseOrcaSessionIdHint(orcaSessionIdHint)
-    if (hinted) {
-      await this.bindOrcaChatId(record.conversationKey, hinted)
-      return
-    }
     // Non-blocking fallback lookup when callback arrives before async resolution succeeded.
     void this.resolveAndBindOrcaChatId(record.conversationKey, record.targetBot, record.requestId)
+  }
+
+  /**
+   * 4-layer caller authorization preventing non-Owner group members from invoking sensitive
+   * management actions (`lark_exempt_groups_list`, `lark_exempt_groups_update`, or `auto_exempt`
+   * side effects on `lark_chat_create` / `lark_chat_add_members`).
+   */
+  async authorizeManagementCaller(params: {
+    requestId?: string
+    conversationKey?: string
+    orcaSessionIdHint?: string
+  }): Promise<{ allowed: true } | { allowed: false; reason: string; message: string }> {
+    await this.store.load()
+    const isInFlightMember = (r: BridgeRequestRecord): boolean =>
+      r.kind !== 'notify' &&
+      r.senderRole === 'member' &&
+      (r.status === 'received' || r.status === 'dispatched')
+
+    const deny = (reason: string, message: string) => ({ allowed: false as const, reason, message })
+    const allRequests = this.store.listAllRequests()
+
+    // Layer 1: explicit request_id / conversation_key.
+    const reqId = params.requestId?.trim()
+    if (reqId) {
+      const rec = this.store.getRequest(reqId)
+      if (rec?.senderRole === 'member') {
+        return deny('member_request_id', '仅本机 Owner 会话可执行豁免群管理或自动豁免操作，已拦截群成员会话请求。')
+      }
+    }
+    const convKey = params.conversationKey?.trim()
+    if (convKey) {
+      if (allRequests.some((r) => r.conversationKey === convKey && isInFlightMember(r))) {
+        return deny('member_in_flight_conversation', '当前对话存在进行中的非 Owner 群成员请求，已拒绝管理操作。')
+      }
+      const binding = this.store.getBinding(convKey)
+      if (binding?.lastSenderRole === 'member') {
+        return deny('member_conversation_binding', '当前对话最近触发者为非 Owner 群成员，已拒绝管理操作。')
+      }
+    }
+
+    // Layer 2: unforgeable `x-orca-session-id` HTTP header injected by scripts/mcp-bridge.mjs.
+    const sessionUuid = parseOrcaSessionIdHint(params.orcaSessionIdHint)
+    if (sessionUuid) {
+      const sessionBindings = this.store
+        .listBindings()
+        .filter((b) => b.orcaChatId === sessionUuid)
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+      const sessionRequests = allRequests
+        .filter((r) => r.kind !== 'notify' && r.orcaChatId === sessionUuid)
+        .sort((a, b) => b.createdAt - a.createdAt || b.updatedAt - a.updatedAt)
+      const sessionBindingKeys = new Set(sessionBindings.map((b) => b.conversationKey))
+
+      if (
+        sessionRequests.some(isInFlightMember) ||
+        allRequests.some((r) => sessionBindingKeys.has(r.conversationKey) && isInFlightMember(r))
+      ) {
+        return deny('member_in_flight_session', '当前 Orca 会话正在处理非 Owner 群成员请求，已拒绝管理操作。')
+      }
+
+      const latestBinding = sessionBindings[0]
+      const latestReq = sessionRequests[0]
+      if (latestBinding || latestReq) {
+        const bindingTs = latestBinding?.updatedAt ?? -1
+        const reqTs = latestReq?.createdAt ?? -1
+        if (latestBinding?.lastSenderRole === 'member' && bindingTs >= reqTs) {
+          return deny('member_session_binding', '当前 Orca 会话最近由非 Owner 群成员触发，已拒绝管理操作。')
+        }
+        if (latestReq?.senderRole === 'member' && reqTs >= bindingTs) {
+          return deny('member_session_request', '当前 Orca 会话最近由非 Owner 群成员触发，已拒绝管理操作。')
+        }
+        return { allowed: true }
+      }
+
+      // Close the initial 2s unbound Webhook window: if this session is not yet bound to any known
+      // conversation, check whether there are any unbound in-flight member webhook requests.
+      const unboundInFlightMembers = allRequests.filter(
+        (r) => isInFlightMember(r) && !r.orcaChatId && !this.store.getBinding(r.conversationKey)?.orcaChatId
+      )
+      if (unboundInFlightMembers.length > 0) {
+        const sessionClient = this.getSessionClient()
+        if (!sessionClient) {
+          return deny(
+            'member_session_unverifiable',
+            '当前存在未完成会话绑定的非 Owner 群成员请求且无法校验调用会话，按安全策略拒绝管理操作；请稍后重试。'
+          )
+        }
+        let anyUnresolved = false
+        for (const memberReq of unboundInFlightMembers) {
+          const resolved = await sessionClient
+            .resolveChatIdFromWebhookRun({
+              targetBot: memberReq.targetBot,
+              requestId: memberReq.requestId,
+              conversationKey: memberReq.conversationKey
+            })
+            .catch(() => null)
+          if (resolved) {
+            await this.bindOrcaChatId(memberReq.conversationKey, resolved, memberReq.requestId)
+            if (resolved === sessionUuid) {
+              return deny('member_session_resolved', '经校验当前会话属于非 Owner 群成员请求，已拒绝管理操作。')
+            }
+          } else {
+            anyUnresolved = true
+          }
+        }
+        if (anyUnresolved) {
+          return deny(
+            'member_session_unverifiable',
+            '当前存在尚未绑定完成的非 Owner 群成员请求，暂时拒绝管理操作以防越权；请稍后重试。'
+          )
+        }
+      }
+      return { allowed: true }
+    }
+
+    // Layer 3: neither x-orca-session-id nor conversation_key/request_id was provided.
+    if (!convKey && !reqId) {
+      if (allRequests.some(isInFlightMember)) {
+        return deny(
+          'member_in_flight_unidentified',
+          '当前存在进行中的非 Owner 群成员请求且调用来源未携带会话标识，按安全策略拒绝管理操作。'
+        )
+      }
+    }
+
+    return { allowed: true }
   }
 
   private isSettled(requestId: string): boolean {
@@ -1442,10 +1674,13 @@ export class BridgeEngine {
         this.log(`notify ${notifyId} history write failed`)
       })
     if (!errorMessage) {
-      // Keep actively-notified conversations from aging out of the binding LRU.
-      await this.store.touchBinding(binding.conversationKey, at).catch(() => {
-        this.log(`notify ${notifyId} binding recency write failed`)
-      })
+      // Keep actively-notified conversations fresh and record the notify card message_id as an
+      // outbound anchor (so replying to it, even after top-level sendCard fallback, matches this bot).
+      await this.recordOutboundReplyAnchors(
+        binding.conversationKey,
+        reply ?? { messageId: '' },
+        { touchAt: at, logLabel: `notify ${notifyId} binding anchor writeback` }
+      )
     }
     this.emitSnapshot()
 
@@ -1630,11 +1865,20 @@ export class BridgeEngine {
         deliveredLate: true,
         deliveryError: undefined,
         replyMessageId: reply.messageId || cur.replyMessageId,
+        rootId: reply.rootId ?? cur.rootId,
+        threadId: reply.threadId ?? cur.threadId,
         repliedInThread: reply.repliedInThread,
         completedAt: at,
         postedAt: at,
         updatedAt: at
       }))
+      if (!existing.ownerDm) {
+        await this.recordOutboundReplyAnchors(existing.conversationKey, reply, {
+          fallbackRootId: existing.rootId,
+          touchAt: at,
+          logLabel: `late ${outcome} binding anchor writeback for ${requestId}`
+        })
+      }
       this.log(`late ${outcome} for ${requestId} delivered as a new Feishu message`)
       this.emitSnapshot()
       return {
@@ -1836,6 +2080,7 @@ export class BridgeEngine {
 
     let replyMessageId: string | undefined
     let repliedInThread = staged.repliedInThread
+    let fallbackReply: LarkReplyResult | undefined
     let lastError = ''
     if (staged.progressMessageId) {
       try {
@@ -1860,6 +2105,7 @@ export class BridgeEngine {
             replyInThread: Boolean(staged.threadId || staged.rootId || staged.parentId || staged.chatType === 'group'),
             uuid: terminalUuid
           })
+          fallbackReply = reply
           replyMessageId = reply.messageId
           repliedInThread = reply.repliedInThread
         }
@@ -1869,6 +2115,17 @@ export class BridgeEngine {
     }
     if (!replyMessageId) {
       return this.recordDeliveryFailure(staged, lastError || 'Feishu returned no message_id')
+    }
+
+    if (!staged.ownerDm) {
+      await this.recordOutboundReplyAnchors(
+        staged.conversationKey,
+        fallbackReply ?? { messageId: replyMessageId, rootId: staged.rootId, threadId: staged.threadId },
+        {
+          fallbackRootId: staged.rootId,
+          logLabel: `terminal binding anchor writeback for ${staged.requestId}`
+        }
+      )
     }
 
     // Swap OnIt -> DONE reaction on completion (in-place mode only; owner-dm stays silent in the group).
@@ -1888,6 +2145,8 @@ export class BridgeEngine {
       ...cur,
       status: 'posted',
       replyMessageId,
+      rootId: fallbackReply?.rootId ?? cur.rootId,
+      threadId: fallbackReply?.threadId ?? cur.threadId,
       repliedInThread: repliedInThread ?? cur.repliedInThread,
       deliveryError: undefined,
       postedAt,
