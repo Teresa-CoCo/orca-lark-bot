@@ -3,6 +3,12 @@ import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promi
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import {
+  ALL_MCP_TOOLS,
+  executeOpenApiMcpTool,
+  isOpenApiToolName,
+  type FeishuMcpToolsProvider
+} from './mcp-tools'
 
 export interface CallbackOutcome {
   ok: boolean
@@ -16,10 +22,25 @@ export interface CallbackOutcome {
 }
 
 export interface CallbackHandlers {
-  onProgress(input: { requestId: string; text: string; stage?: string }): Promise<CallbackOutcome>
-  onComplete(input: { requestId: string; answer: string }): Promise<CallbackOutcome>
-  onFail(input: { requestId: string; error: string }): Promise<CallbackOutcome>
+  onProgress(input: {
+    requestId: string
+    text: string
+    stage?: string
+    orcaSessionIdHint?: string
+  }): Promise<CallbackOutcome>
+  onComplete(input: {
+    requestId: string
+    answer: string
+    orcaSessionIdHint?: string
+  }): Promise<CallbackOutcome>
+  onFail(input: {
+    requestId: string
+    error: string
+    orcaSessionIdHint?: string
+  }): Promise<CallbackOutcome>
   onNotify(input: { conversationKey: string; text: string }): Promise<CallbackOutcome>
+  /** Optional multi-bot Feishu OpenAPI provider for the 10 Feishu OpenAPI MCP tools. */
+  openApiProvider?: FeishuMcpToolsProvider
 }
 
 export interface CallbackServerOptions {
@@ -94,64 +115,16 @@ function verifyBearer(header: string | undefined, expectedToken: string): boolea
   return timingSafeEqual(a, b)
 }
 
-const MCP_TOOLS = [
-  {
-    name: 'lark_bridge_report_progress',
-    description:
-      'Report an interim progress update back to the Feishu card bound to `request_id`.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        request_id: { type: 'string', description: 'Opaque request_id from the Feishu webhook payload.' },
-        text: { type: 'string', description: 'Concise progress update shown on the Feishu card.' },
-        stage: { type: 'string', description: 'Optional short stage label (e.g. Analyzing, Testing).' }
-      },
-      required: ['request_id', 'text']
-    }
-  },
-  {
-    name: 'lark_bridge_complete',
-    description:
-      'Finish a Feishu request by delivering the final answer to the original Feishu message/thread bound to `request_id`. If the request already timed out, the answer is posted to the same conversation as a new message.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        request_id: { type: 'string', description: 'Opaque request_id from the Feishu webhook payload.' },
-        answer: { type: 'string', description: 'Final Markdown answer to post back to Feishu.' }
-      },
-      required: ['request_id', 'answer']
-    }
-  },
-  {
-    name: 'lark_bridge_fail',
-    description:
-      'Mark a Feishu request as failed and show a clear error state on the Feishu card bound to `request_id`. If the request already timed out, the error is posted to the same conversation as a new message.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        request_id: { type: 'string', description: 'Opaque request_id from the Feishu webhook payload.' },
-        error: { type: 'string', description: 'Human-readable failure reason.' }
-      },
-      required: ['request_id', 'error']
-    }
-  },
-  {
-    name: 'lark_bridge_notify',
-    description:
-      'Proactively send a new Markdown message to the Feishu conversation identified by `conversation_key`, at any time (no active request needed: after complete, timeout, or plugin restart). Only the paired Owner DM and groups still in the allowlist are reachable.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        conversation_key: {
-          type: 'string',
-          description: 'Opaque conversation_key from an earlier Feishu webhook payload.'
-        },
-        text: { type: 'string', description: 'Markdown message to post into that Feishu conversation.' }
-      },
-      required: ['conversation_key', 'text']
-    }
-  }
-]
+function readSessionIdHeader(req: IncomingMessage): string | undefined {
+  const raw = req.headers['x-orca-session-id']
+  const val = Array.isArray(raw) ? raw[0] : raw
+  return typeof val === 'string' && val.trim() ? val.trim() : undefined
+}
+
+const EMPTY_OPENAPI_PROVIDER: FeishuMcpToolsProvider = {
+  listBots: () => [],
+  resolveBotIdByConversationKey: () => undefined
+}
 
 /**
  * Authenticated loopback-only (`127.0.0.1`) callback & Streamable HTTP MCP server.
@@ -303,7 +276,8 @@ export class LocalCallbackServer {
 
   private async dispatchCallback(
     kind: 'progress' | 'complete' | 'fail' | 'notify',
-    body: Record<string, unknown>
+    body: Record<string, unknown>,
+    orcaSessionIdHint?: string
   ): Promise<CallbackOutcome> {
     if (kind === 'notify') {
       const conversationKey = typeof body.conversation_key === 'string' ? body.conversation_key.trim() : ''
@@ -326,17 +300,17 @@ export class LocalCallbackServer {
         return { ok: false, code: 'invalid_params', message: 'Missing required string field: text' }
       }
       const stage = typeof body.stage === 'string' ? body.stage.trim() : undefined
-      return this.handlers.onProgress({ requestId, text, stage })
+      return this.handlers.onProgress({ requestId, text, stage, ...(orcaSessionIdHint ? { orcaSessionIdHint } : {}) })
     }
     if (kind === 'complete') {
       const answer = typeof body.answer === 'string' ? body.answer : ''
       if (!answer.trim()) {
         return { ok: false, code: 'invalid_params', message: 'Missing required string field: answer' }
       }
-      return this.handlers.onComplete({ requestId, answer })
+      return this.handlers.onComplete({ requestId, answer, ...(orcaSessionIdHint ? { orcaSessionIdHint } : {}) })
     }
     const error = typeof body.error === 'string' && body.error.trim() ? body.error.trim() : 'Unknown error'
-    return this.handlers.onFail({ requestId, error })
+    return this.handlers.onFail({ requestId, error, ...(orcaSessionIdHint ? { orcaSessionIdHint } : {}) })
   }
 
   private mapOutcomeStatus(outcome: CallbackOutcome): number {
@@ -349,7 +323,10 @@ export class LocalCallbackServer {
     return 400
   }
 
-  private async handleMcpJsonRpc(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private async handleMcpJsonRpc(
+    body: Record<string, unknown>,
+    orcaSessionIdHint?: string
+  ): Promise<Record<string, unknown>> {
     const id = body.id ?? null
     const method = typeof body.method === 'string' ? body.method : ''
     if (method === 'initialize') {
@@ -359,7 +336,7 @@ export class LocalCallbackServer {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'orca-lark-bot-bridge', version: '0.1.0' }
+          serverInfo: { name: 'orca-lark-bot-bridge', version: '0.2.0' }
         }
       }
     }
@@ -367,7 +344,7 @@ export class LocalCallbackServer {
       return { jsonrpc: '2.0', id, result: {} }
     }
     if (method === 'tools/list') {
-      return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } }
+      return { jsonrpc: '2.0', id, result: { tools: ALL_MCP_TOOLS } }
     }
     if (method === 'tools/call') {
       const params =
@@ -380,15 +357,21 @@ export class LocalCallbackServer {
           ? (params.arguments as Record<string, unknown>)
           : {}
 
-      let outcome: CallbackOutcome
+      let resultPayload: Record<string, unknown>
       if (toolName === 'lark_bridge_report_progress') {
-        outcome = await this.dispatchCallback('progress', args)
+        resultPayload = (await this.dispatchCallback('progress', args, orcaSessionIdHint)) as unknown as Record<string, unknown>
       } else if (toolName === 'lark_bridge_complete') {
-        outcome = await this.dispatchCallback('complete', args)
+        resultPayload = (await this.dispatchCallback('complete', args, orcaSessionIdHint)) as unknown as Record<string, unknown>
       } else if (toolName === 'lark_bridge_fail') {
-        outcome = await this.dispatchCallback('fail', args)
+        resultPayload = (await this.dispatchCallback('fail', args, orcaSessionIdHint)) as unknown as Record<string, unknown>
       } else if (toolName === 'lark_bridge_notify') {
-        outcome = await this.dispatchCallback('notify', args)
+        resultPayload = (await this.dispatchCallback('notify', args, orcaSessionIdHint)) as unknown as Record<string, unknown>
+      } else if (isOpenApiToolName(toolName)) {
+        resultPayload = await executeOpenApiMcpTool(
+          toolName,
+          args,
+          this.handlers.openApiProvider ?? EMPTY_OPENAPI_PROVIDER
+        )
       } else {
         return {
           jsonrpc: '2.0',
@@ -401,8 +384,8 @@ export class LocalCallbackServer {
         jsonrpc: '2.0',
         id,
         result: {
-          isError: !outcome.ok,
-          content: [{ type: 'text', text: JSON.stringify(outcome) }]
+          isError: resultPayload.ok !== true,
+          content: [{ type: 'text', text: JSON.stringify(resultPayload) }]
         }
       }
     }
@@ -447,6 +430,8 @@ export class LocalCallbackServer {
       return
     }
 
+    const orcaSessionIdHint = readSessionIdHeader(req)
+
     try {
       if (urlPath === '/callback/hello') {
         // Sent by scripts/mcp-bridge.mjs when the Bot's agent starts the MCP server.
@@ -454,27 +439,27 @@ export class LocalCallbackServer {
         return
       }
       if (urlPath === '/callback/progress') {
-        const outcome = await this.dispatchCallback('progress', body)
+        const outcome = await this.dispatchCallback('progress', body, orcaSessionIdHint)
         sendJson(res, this.mapOutcomeStatus(outcome), outcome as unknown as Record<string, unknown>)
         return
       }
       if (urlPath === '/callback/complete') {
-        const outcome = await this.dispatchCallback('complete', body)
+        const outcome = await this.dispatchCallback('complete', body, orcaSessionIdHint)
         sendJson(res, this.mapOutcomeStatus(outcome), outcome as unknown as Record<string, unknown>)
         return
       }
       if (urlPath === '/callback/fail') {
-        const outcome = await this.dispatchCallback('fail', body)
+        const outcome = await this.dispatchCallback('fail', body, orcaSessionIdHint)
         sendJson(res, this.mapOutcomeStatus(outcome), outcome as unknown as Record<string, unknown>)
         return
       }
       if (urlPath === '/callback/notify') {
-        const outcome = await this.dispatchCallback('notify', body)
+        const outcome = await this.dispatchCallback('notify', body, orcaSessionIdHint)
         sendJson(res, this.mapOutcomeStatus(outcome), outcome as unknown as Record<string, unknown>)
         return
       }
       if (urlPath === '/mcp') {
-        const rpcResponse = await this.handleMcpJsonRpc(body)
+        const rpcResponse = await this.handleMcpJsonRpc(body, orcaSessionIdHint)
         sendJson(res, 200, rpcResponse)
         return
       }

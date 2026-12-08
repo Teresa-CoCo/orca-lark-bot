@@ -80,9 +80,9 @@ test('pbbp2.Frame protobuf codec round-trips frames and reassembles split fragme
   assert.equal(incoming.mentions[0]?.openId, 'ou_bot')
 })
 
-test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers progress/complete/notify to LocalCallbackServer', async () => {
-  const receivedProgress: Array<{ requestId: string; text: string; stage?: string }> = []
-  const receivedCompletes: Array<{ requestId: string; answer: string }> = []
+test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers progress/complete/notify + x-orca-session-id to LocalCallbackServer', async () => {
+  const receivedProgress: Array<{ requestId: string; text: string; stage?: string; orcaSessionIdHint?: string }> = []
+  const receivedCompletes: Array<{ requestId: string; answer: string; orcaSessionIdHint?: string }> = []
   const receivedNotifies: Array<{ conversationKey: string; text: string }> = []
   const runtimeFilePath = join(tmpdir(), `orca-lark-bridge-test-${process.pid}-${Date.now()}.json`)
 
@@ -135,7 +135,11 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
     // 2. Spawn real stdio MCP bridge (`scripts/mcp-bridge.mjs`) pointing at runtimeFilePath.
     const scriptPath = resolve('scripts/mcp-bridge.mjs')
     const child = spawn('node', [scriptPath], {
-      env: { ...process.env, ORCA_LARK_BRIDGE_RUNTIME: runtimeFilePath },
+      env: {
+        ...process.env,
+        ORCA_LARK_BRIDGE_RUNTIME: runtimeFilePath,
+        ORCA_SESSION_ID: 'orca_session_id:bb415c81-46a8-4dc5-9e35-88dd66eafb8f'
+      },
       stdio: ['pipe', 'pipe', 'pipe']
     })
 
@@ -204,10 +208,26 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
     child.kill('SIGTERM')
 
     assert.equal(responses.length, 5)
-    const toolsList = responses[1].result as { tools: Array<{ name: string }> }
+    const toolsList = responses.find((r) => r.id === 2)?.result as { tools: Array<{ name: string }> }
+    assert.equal(toolsList.tools.length, 14)
     assert.deepEqual(
       toolsList.tools.map((t) => t.name),
-      ['lark_bridge_report_progress', 'lark_bridge_complete', 'lark_bridge_fail', 'lark_bridge_notify']
+      [
+        'lark_bridge_report_progress',
+        'lark_bridge_complete',
+        'lark_bridge_fail',
+        'lark_bridge_notify',
+        'lark_api_list_bots',
+        'lark_chat_create',
+        'lark_chat_add_members',
+        'lark_chat_list',
+        'lark_chat_get',
+        'lark_chat_members',
+        'lark_message_send',
+        'lark_message_reply',
+        'lark_user_batch_get_id',
+        'lark_user_get'
+      ]
     )
     const notifyResult = responses.find((r) => r.id === 5)?.result as {
       isError: boolean
@@ -217,10 +237,19 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
     assert.match(notifyResult.content[0].text, /new_message/)
     assert.deepEqual(receivedNotifies, [{ conversationKey: 'conv_abc', text: '异步结果：全部通过' }])
     assert.deepEqual(receivedProgress, [
-      { requestId: 'req_mcp_1', stage: 'Build', text: '正在编译校验' }
+      {
+        requestId: 'req_mcp_1',
+        stage: 'Build',
+        text: '正在编译校验',
+        orcaSessionIdHint: 'orca_session_id:bb415c81-46a8-4dc5-9e35-88dd66eafb8f'
+      }
     ])
     assert.deepEqual(receivedCompletes, [
-      { requestId: 'req_mcp_1', answer: '全部通过！' }
+      {
+        requestId: 'req_mcp_1',
+        answer: '全部通过！',
+        orcaSessionIdHint: 'orca_session_id:bb415c81-46a8-4dc5-9e35-88dd66eafb8f'
+      }
     ])
   } finally {
     await server.stop()

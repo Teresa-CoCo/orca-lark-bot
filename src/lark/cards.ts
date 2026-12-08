@@ -139,6 +139,23 @@ export function buildNoticeCard(text: string, source: { chatId: string; domain: 
 }
 
 /**
+ * Convenience Markdown interactive card wrapper (JSON 2.0) with 28 KB byte-budget protection,
+ * used by `lark_message_send` / `lark_message_reply` when `msg_type` is `"markdown"`.
+ */
+export function buildMarkdownCard(text: string): Record<string, unknown> {
+  return fitCard(truncate(text, CARD_TEXT_LIMITS.answer), (content) => ({
+    schema: '2.0',
+    config: {
+      wide_screen_mode: true,
+      update_multi: true
+    },
+    body: {
+      elements: [{ tag: 'markdown', content }]
+    }
+  }))
+}
+
+/**
  * Builds a Feishu Interactive Card (JSON 2.0) for each stage of the Bot request lifecycle.
  */
 export function buildStageCard(input: BuildProgressCardParams): Record<string, unknown> {

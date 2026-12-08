@@ -6,9 +6,14 @@
  *   orca bot tools add "node '/abs/path/to/orca-lark-bot/scripts/mcp-bridge.mjs'" \
  *     --name lark-bridge --bot MyBot
  *
- * On each tool call, reads the live loopback endpoint & bearer token from
+ * On each request, reads the live loopback endpoint & bearer token from
  * `~/.orca-lark-bot-bridge/runtime.json` (or `ORCA_LARK_BRIDGE_RUNTIME`) so plugin
  * worker restarts and ephemeral port changes are completely transparent to the Bot.
+ *
+ * `tools/list` queries `${runtime.callbackUrl}/mcp` dynamically (falling back to the
+ * built-in 14-tool manifest when the worker is offline). `tools/call` forwards JSON-RPC
+ * directly to `${runtime.callbackUrl}/mcp` and optionally attaches `x-orca-session-id`
+ * when `ORCA_SESSION_ID` is present in the environment.
  */
 
 import { readFile } from 'node:fs/promises'
@@ -20,7 +25,22 @@ const RUNTIME_PATH =
   process.env.ORCA_LARK_BRIDGE_RUNTIME ||
   join(homedir(), '.orca-lark-bot-bridge', 'runtime.json')
 
-const TOOLS = [
+const BOT_IDENTITY_PROPS = {
+  bot_id: {
+    type: 'string',
+    description: 'Optional Feishu bot instance id from lark_api_list_bots (e.g. "default" or "fb_xxxxxxxx").'
+  },
+  app_id: {
+    type: 'string',
+    description: 'Optional Feishu app_id (e.g. "cli_xxxx") to select the Feishu bot identity.'
+  },
+  conversation_key: {
+    type: 'string',
+    description: 'Optional opaque conversation_key to automatically resolve the owning Feishu bot.'
+  }
+}
+
+const FALLBACK_TOOLS = [
   {
     name: 'lark_bridge_report_progress',
     description:
@@ -38,7 +58,7 @@ const TOOLS = [
   {
     name: 'lark_bridge_complete',
     description:
-      'Deliver the final Markdown answer back to the exact Feishu message/thread bound to request_id. If the request already timed out, the answer is posted to the same conversation as a new message (result reports delivery "new_message").',
+      'Deliver the final Markdown answer back to the exact Feishu message/thread bound to request_id. If the request already timed out, the answer is posted to the same conversation as a new message.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -64,30 +84,178 @@ const TOOLS = [
   {
     name: 'lark_bridge_notify',
     description:
-      'Proactively send a new Markdown message to the Feishu conversation identified by conversation_key, at any time: no active request_id needed, works after complete, timeout, or plugin restart. Use it to push async results (worker output, scheduled jobs). Only the paired Owner DM and groups still in the allowlist are reachable; unknown or revoked conversation_keys are rejected.',
+      'Proactively send a new Markdown message to the Feishu conversation identified by conversation_key, at any time (no active request needed: works after complete, timeout, or plugin restart).',
     inputSchema: {
       type: 'object',
       properties: {
         conversation_key: {
           type: 'string',
-          description: 'Opaque conversation_key from an earlier Feishu webhook payload (keep it for later turns).'
+          description: 'Opaque conversation_key from an earlier Feishu webhook payload.'
         },
         text: { type: 'string', description: 'Markdown message to post into that Feishu conversation.' }
       },
       required: ['conversation_key', 'text']
     }
+  },
+  {
+    name: 'lark_api_list_bots',
+    description:
+      'List all configured Feishu bot instances (bot_id, display name, app_id, domain, connection state, default Orca bot). Never exposes secrets or webhook URLs.',
+    inputSchema: { type: 'object', properties: {}, required: [] }
+  },
+  {
+    name: 'lark_chat_create',
+    description: 'Create a new Feishu group chat via POST /open-apis/im/v1/chats.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS,
+        name: { type: 'string' },
+        description: { type: 'string' },
+        user_id_list: { type: 'array', items: { type: 'string' } },
+        bot_id_list: { type: 'array', items: { type: 'string' } },
+        owner_id: { type: 'string' },
+        user_id_type: { type: 'string' },
+        chat_mode: { type: 'string' },
+        chat_type: { type: 'string' },
+        external: { type: 'boolean' }
+      },
+      required: ['name']
+    }
+  },
+  {
+    name: 'lark_chat_add_members',
+    description: 'Add users or bots to a Feishu group chat via POST /open-apis/im/v1/chats/:chat_id/members.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS,
+        chat_id: { type: 'string' },
+        id_list: { type: 'array', items: { type: 'string' } },
+        member_id_type: { type: 'string' },
+        succeed_type: { type: 'integer' }
+      },
+      required: ['chat_id', 'id_list']
+    }
+  },
+  {
+    name: 'lark_chat_list',
+    description: 'List Feishu group chats that the bot belongs to via GET /open-apis/im/v1/chats.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS,
+        page_size: { type: 'integer' },
+        page_token: { type: 'string' },
+        sort_type: { type: 'string' }
+      },
+      required: []
+    }
+  },
+  {
+    name: 'lark_chat_get',
+    description: 'Get details of a Feishu group chat via GET /open-apis/im/v1/chats/:chat_id.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS,
+        chat_id: { type: 'string' },
+        user_id_type: { type: 'string' }
+      },
+      required: ['chat_id']
+    }
+  },
+  {
+    name: 'lark_chat_members',
+    description: 'List members of a Feishu group chat via GET /open-apis/im/v1/chats/:chat_id/members.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS,
+        chat_id: { type: 'string' },
+        member_id_type: { type: 'string' },
+        page_size: { type: 'integer' },
+        page_token: { type: 'string' }
+      },
+      required: ['chat_id']
+    }
+  },
+  {
+    name: 'lark_message_send',
+    description: 'Send a message to a Feishu chat or user (supports msg_type "markdown" auto-card wrapper).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS,
+        receive_id: { type: 'string' },
+        receive_id_type: { type: 'string' },
+        msg_type: { type: 'string' },
+        content: {},
+        uuid: { type: 'string' }
+      },
+      required: ['receive_id', 'content']
+    }
+  },
+  {
+    name: 'lark_message_reply',
+    description: 'Reply to an existing Feishu message (supports reply_in_thread and msg_type "markdown").',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS,
+        message_id: { type: 'string' },
+        msg_type: { type: 'string' },
+        content: {},
+        reply_in_thread: { type: 'boolean' },
+        uuid: { type: 'string' }
+      },
+      required: ['message_id', 'content']
+    }
+  },
+  {
+    name: 'lark_user_batch_get_id',
+    description: 'Resolve Feishu user IDs from emails and/or mobiles via contact/v3/users/batch_get_id.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS,
+        emails: { type: 'array', items: { type: 'string' } },
+        mobiles: { type: 'array', items: { type: 'string' } },
+        user_id_type: { type: 'string' },
+        include_resigned: { type: 'boolean' }
+      },
+      required: []
+    }
+  },
+  {
+    name: 'lark_user_get',
+    description: 'Get basic profile info for a Feishu user via GET /open-apis/contact/v3/users/:user_id.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS,
+        user_id: { type: 'string' },
+        user_id_type: { type: 'string' }
+      },
+      required: ['user_id']
+    }
   }
 ]
 
-const ROUTE_BY_TOOL = {
-  lark_bridge_report_progress: '/callback/progress',
-  lark_bridge_complete: '/callback/complete',
-  lark_bridge_fail: '/callback/fail',
-  lark_bridge_notify: '/callback/notify'
-}
-
 function writeResponse(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`)
+}
+
+function buildHeaders(token) {
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json'
+  }
+  const sessionId = process.env.ORCA_SESSION_ID?.trim()
+  if (sessionId) {
+    headers['x-orca-session-id'] = sessionId
+  }
+  return headers
 }
 
 async function loadRuntimeDescriptor() {
@@ -120,10 +288,7 @@ async function announceToWorker() {
     try {
       await fetch(`${runtime.callbackUrl}/callback/hello`, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${runtime.token}`,
-          'Content-Type': 'application/json'
-        },
+        headers: buildHeaders(runtime.token),
         body: '{}',
         signal: ctrl.signal
       })
@@ -135,26 +300,68 @@ async function announceToWorker() {
   }
 }
 
-async function handleToolCall(toolName, args) {
-  const route = ROUTE_BY_TOOL[toolName]
-  if (!route) {
-    return {
-      isError: true,
-      content: [{ type: 'text', text: JSON.stringify({ ok: false, error: `Unknown tool: ${toolName}` }) }]
-    }
-  }
-
+async function fetchDynamicTools(id) {
   try {
     const runtime = await loadRuntimeDescriptor()
-    const res = await fetch(`${runtime.callbackUrl}${route}`, {
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), 3000)
+    timer.unref?.()
+    try {
+      const res = await fetch(`${runtime.callbackUrl}/mcp`, {
+        method: 'POST',
+        headers: buildHeaders(runtime.token),
+        body: JSON.stringify({ jsonrpc: '2.0', id: id ?? 'list', method: 'tools/list' }),
+        signal: ctrl.signal
+      })
+      if (!res.ok) return FALLBACK_TOOLS
+      const data = await res.json()
+      if (data && data.result && Array.isArray(data.result.tools) && data.result.tools.length > 0) {
+        return data.result.tools
+      }
+      return FALLBACK_TOOLS
+    } finally {
+      clearTimeout(timer)
+    }
+  } catch {
+    return FALLBACK_TOOLS
+  }
+}
+
+async function handleToolCall(id, toolName, args) {
+  try {
+    const runtime = await loadRuntimeDescriptor()
+    const res = await fetch(`${runtime.callbackUrl}/mcp`, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${runtime.token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(args ?? {})
+      headers: buildHeaders(runtime.token),
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: id ?? 'call',
+        method: 'tools/call',
+        params: {
+          name: toolName,
+          arguments: args ?? {}
+        }
+      })
     })
     const text = await res.text()
+    let parsed
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: text || JSON.stringify({ ok: false, error: `HTTP ${res.status}` }) }]
+      }
+    }
+    if (parsed && parsed.result && Array.isArray(parsed.result.content)) {
+      return parsed.result
+    }
+    if (parsed && parsed.error) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ ok: false, error: parsed.error.message || 'MCP error' }) }]
+      }
+    }
     return {
       isError: !res.ok,
       content: [{ type: 'text', text }]
@@ -189,7 +396,7 @@ async function handleMessage(msg) {
       result: {
         protocolVersion: '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'orca-lark-bot-bridge-stdio', version: '0.1.0' }
+        serverInfo: { name: 'orca-lark-bot-bridge-stdio', version: '0.2.0' }
       }
     })
     void announceToWorker()
@@ -202,14 +409,15 @@ async function handleMessage(msg) {
   }
 
   if (method === 'tools/list') {
-    writeResponse({ jsonrpc: '2.0', id, result: { tools: TOOLS } })
+    const tools = await fetchDynamicTools(id)
+    writeResponse({ jsonrpc: '2.0', id, result: { tools } })
     return
   }
 
   if (method === 'tools/call') {
     const toolName = params && typeof params.name === 'string' ? params.name : ''
     const toolArgs = params && typeof params.arguments === 'object' ? params.arguments : {}
-    const result = await handleToolCall(toolName, toolArgs)
+    const result = await handleToolCall(id, toolName, toolArgs)
     writeResponse({ jsonrpc: '2.0', id, result })
     return
   }

@@ -8,6 +8,7 @@ import {
   type Pbbp2Frame
 } from './pbbp2-frame'
 import { describeMessageContent, parseRawMessageItems } from './message-content'
+import { FeishuOpenApiClient } from './openapi-client'
 import type {
   LarkBotInfo,
   LarkIncomingMessage,
@@ -34,11 +35,8 @@ export interface FeishuDirectTransportOptions {
   domain: string
   log?: (msg: string) => void
   fetchImpl?: typeof fetch
-}
-
-interface TenantTokenCache {
-  token: string
-  expiresAt: number
+  /** Optional shared OpenAPI client to avoid duplicate tenant_access_token caches per bot. */
+  openApiClient?: FeishuOpenApiClient
 }
 
 interface WsClientConfig {
@@ -148,7 +146,7 @@ export class FeishuDirectTransport implements LarkTransport {
   private readonly log: (msg: string) => void
   private readonly fetchImpl: typeof fetch
 
-  private tokenCache: TenantTokenCache | null = null
+  private readonly openApi: FeishuOpenApiClient
   private botInfo: LarkBotInfo = {}
   private status: LarkTransportStatus
   private onMessage?: LarkMessageHandler
@@ -167,6 +165,15 @@ export class FeishuDirectTransport implements LarkTransport {
     this.domain = options.domain.replace(/\/+$/, '')
     this.log = options.log ?? (() => undefined)
     this.fetchImpl = options.fetchImpl ?? fetch
+    this.openApi =
+      options.openApiClient ??
+      new FeishuOpenApiClient({
+        appId: this.appId,
+        appSecret: this.appSecret,
+        domain: this.domain,
+        fetchImpl: this.fetchImpl,
+        log: this.log
+      })
     this.status = {
       state: 'offline',
       since: Date.now(),
@@ -420,82 +427,17 @@ export class FeishuDirectTransport implements LarkTransport {
     return { url: body.data.URL, config: body.data.ClientConfig }
   }
 
-  private async getTenantAccessToken(signal: AbortSignal): Promise<string> {
-    const now = Date.now()
-    if (this.tokenCache && now < this.tokenCache.expiresAt - 60_000) {
-      return this.tokenCache.token
-    }
-    const res = await this.fetchImpl(
-      `${this.domain}/open-apis/auth/v3/tenant_access_token/internal`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        body: JSON.stringify({ app_id: this.appId, app_secret: this.appSecret }),
-        signal
-      }
-    )
-    const body = (await res.json()) as {
-      code?: number
-      msg?: string
-      tenant_access_token?: string
-      expire?: number
-    }
-    if (!res.ok || body.code !== 0 || !body.tenant_access_token) {
-      throw new Error(
-        `Feishu tenant_access_token failed (HTTP ${res.status}, code=${body.code}): ${body.msg ?? 'unknown'}`
-      )
-    }
-    this.tokenCache = {
-      token: body.tenant_access_token,
-      expiresAt: now + (body.expire ?? 7200) * 1000
-    }
-    return this.tokenCache.token
-  }
-
   private async apiRequest<T>(
     method: string,
     path: string,
     payload?: Record<string, unknown>,
     signal?: AbortSignal
   ): Promise<T> {
-    // One deadline covers token acquisition, the request and reading its body.
-    const deadline = withDeadline(signal)
-    deadline.throwIfAborted()
-    const token = await this.getTenantAccessToken(deadline)
-    deadline.throwIfAborted()
-    const res = await this.fetchImpl(`${this.domain}${path}`, {
-      method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json; charset=utf-8'
-      },
-      body: payload ? JSON.stringify(payload) : undefined,
-      signal: deadline
-    })
-    const body = (await res.json()) as { code?: number; msg?: string; data?: T } & T
-    // Strict envelope: only a numeric `code === 0` confirms the operation.
-    if (!res.ok || typeof body?.code !== 'number' || body.code !== 0) {
-      const err = new Error(
-        `Feishu API ${method} ${path} failed (HTTP ${res.status}, code=${body?.code}): ${body?.msg ?? 'unknown'}`
-      ) as Error & { feishuCode?: number }
-      err.feishuCode = body?.code
-      throw err
-    }
-    return (body.data ?? body) as T
+    return this.openApi.request<T>(method, path, payload, signal)
   }
 
   private async fetchBotInfo(): Promise<LarkBotInfo> {
-    // Same 5 s identity budget as the SDK adapter (combined with the default deadline in apiRequest).
-    const data = await this.apiRequest<{ bot?: { open_id?: string; app_name?: string } }>(
-      'GET',
-      '/open-apis/bot/v3/info',
-      undefined,
-      AbortSignal.timeout(BOT_INFO_TIMEOUT_MS)
-    )
-    return {
-      openId: data.bot?.open_id,
-      appName: data.bot?.app_name
-    }
+    return this.openApi.getBotInfo(AbortSignal.timeout(BOT_INFO_TIMEOUT_MS))
   }
 
   async addReaction(messageId: string, emojiType: string): Promise<string | null> {
