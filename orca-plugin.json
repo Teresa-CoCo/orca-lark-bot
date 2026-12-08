@@ -3,7 +3,7 @@
   "id": "lark-bot-bridge",
   "name": "Lark Bot Bridge",
   "version": "0.1.0",
-  "description": "Bridge a Feishu/Lark self-built bot over persistent WebSocket to your local Orca Bot.",
+  "description": "Bridge one or more Feishu/Lark self-built bots over persistent WebSocket to local Orca Bots with exempt groups, thread session reuse, and 14 Feishu MCP tools.",
   "repository": "https://github.com/aliuda/orca-lark-bot",
   "license": "MIT",
   "engines": {
@@ -83,16 +83,16 @@
       },
       {
         "key": "webhookUrl",
-        "title": "Orca Bot Webhook URL",
-        "description": "Default Webhook URL copied from the target Bot's webhook.call automation card in Orca.",
+        "title": "Orca Bot Webhook URL (Legacy Import)",
+        "description": "Managed securely in the Lark Bot panel (encrypted in secrets:own). Values pasted here are automatically migrated to secrets:own and cleared from plaintext settings.",
         "type": "string",
         "default": "",
         "placeholder": "https://..."
       },
       {
         "key": "botRoutes",
-        "title": "Additional Bot Routes",
-        "description": "Optional /<BotName> routes for multi-bot dispatch, one per line as BotName=WebhookURL (or JSON {\"BotName\":\"WebhookURL\"}). URLs are never logged or shown in plaintext.",
+        "title": "Additional Bot Routes (Legacy Import)",
+        "description": "Managed securely in the Lark Bot panel (encrypted in secrets:own). Legacy BotName=WebhookURL entries pasted here are automatically migrated to secrets:own and cleared.",
         "type": "string",
         "default": "",
         "multiline": true,
@@ -100,8 +100,8 @@
       },
       {
         "key": "allowedChatIds",
-        "title": "Allowed Group Chat IDs",
-        "description": "Comma or newline separated opt-in Feishu group chat_ids where @bot /<BotName> is enabled.",
+        "title": "Exempt Group Chat IDs (Default Bot)",
+        "description": "Comma or newline separated exempt Feishu group chat_ids for the default bot (direct @bot triggers the default Orca Bot). Manage per-group options in the Lark Bot panel.",
         "type": "string",
         "default": "",
         "multiline": true,

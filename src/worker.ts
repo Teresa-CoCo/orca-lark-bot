@@ -8,7 +8,7 @@ import type { Disposable, JsonValue } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { writeBoundedValue } from './bounded-storage'
 import { LocalCallbackServer, type CallbackHandlers } from './bot/callback-server'
-import type { FeishuApiBotContext, FeishuMcpToolsProvider } from './bot/mcp-tools'
+import { EXTENDED_API_TENANT_SCOPES, type FeishuApiBotContext, type FeishuMcpToolsProvider } from './bot/mcp-tools'
 import { CliOrcaSessionClient, type OrcaSessionClient } from './bot/orca-session-client'
 import { OrcaWebhookDispatcher, type BotDispatcher } from './bot/webhook-dispatcher'
 import { BridgeEngine, type BotEngineConfig } from './bridge-engine'
@@ -417,7 +417,14 @@ export class BridgeWorkerController {
       ownerMode: profile.ownerMode,
       transport: rt.transport,
       connection: this.buildConnectionSnapshot(profile.id),
-      registration: rt.registration
+      registration: rt.registration,
+      ...(profile.appId.trim()
+        ? {
+            extendedScopesUrl: buildPrefillUrl(profile.domain, profile.appId.trim(), {
+              scopes: { tenant: [...EXTENDED_API_TENANT_SCOPES], user: [] }
+            })
+          }
+        : {})
     }
   }
 

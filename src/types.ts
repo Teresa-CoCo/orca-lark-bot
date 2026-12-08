@@ -370,6 +370,8 @@ export interface FeishuBotRuntimeSnapshot {
   ownerPairing: OwnerPairingState
   connection: ConnectionSnapshot
   registration: AppRegistrationSnapshot
+  /** Pre-filled Feishu launcher URL to add extended OpenAPI scopes (group/contact) for this app. */
+  extendedScopesUrl?: string
 }
 
 export interface BridgeStats {

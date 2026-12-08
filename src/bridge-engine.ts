@@ -61,6 +61,7 @@ export interface BotEngineConfig {
   transport: LarkTransport | null
   connection: ConnectionSnapshot
   registration: AppRegistrationSnapshot
+  extendedScopesUrl?: string
 }
 
 export interface BridgeEngineOptions {
@@ -468,7 +469,8 @@ export class BridgeEngine {
       ownerMode: bot.ownerMode,
       ownerPairing: maskOwner(this.store.getOwnerState(bot.id)),
       connection: { ...bot.connection, botOpenId: maskFeishuId(bot.connection.botOpenId) },
-      registration: bot.registration
+      registration: bot.registration,
+      ...(bot.extendedScopesUrl ? { extendedScopesUrl: bot.extendedScopesUrl } : {})
     }))
 
     const primarySnap = botSnapshots.find((b) => b.id === primary.id) ?? botSnapshots[0]
