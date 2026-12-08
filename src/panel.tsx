@@ -37,10 +37,13 @@ import {
 import type { LocalOrcaBotInfo } from './bot/orca-session-client'
 import type { BotProfilePatch } from './protocol'
 import {
+  ALL_EXTENDED_SCOPE_LIST,
   buildAutomationCommand,
   buildBotSetupChecklist,
   buildMcpToolCommand,
-  MCP_TOOL_QUICK_REFERENCE
+  GROUP_MSG_SCOPE,
+  MCP_TOOL_QUICK_REFERENCE,
+  MINIMAL_SCOPE_LIST
 } from './setup-guide'
 import {
   DEFAULT_FEISHU_BOT_ID,
@@ -104,11 +107,8 @@ const fetchedChatsAtom = atom<{
 /** `finishedAt` of the one-click result the user dismissed, so its callout stays hidden. */
 const registrationDismissedAtom = atom<Record<string, number>>({})
 
-const MINIMAL_SCOPE_SUMMARY =
-  'im:message、im:message:send_as_bot、im:message.p2p_msg:readonly、im:message.group_at_msg:readonly、im:message.reactions:write_only'
-
-const EXTENDED_SCOPE_SUMMARY =
-  'im:chat:readonly、im:chat:create、im:chat.members:write_only、im:chat.members:read、contact:user.id:readonly、contact:user.base:readonly'
+const MINIMAL_SCOPE_SUMMARY = MINIMAL_SCOPE_LIST.join('、')
+const EXTENDED_SCOPE_SUMMARY = ALL_EXTENDED_SCOPE_LIST.join('、')
 
 /** Synthesizes a single-bot list when rendering older/minimal BridgeSnapshot fixtures. */
 function getBotList(snap: BridgeSnapshot): FeishuBotRuntimeSnapshot[] {
@@ -130,6 +130,7 @@ function getBotList(snap: BridgeSnapshot): FeishuBotRuntimeSnapshot[] {
         .map((r) => ({ id: r.name.toLowerCase(), name: r.name, webhookPreview: r.webhookUrlPreview })),
       exemptGroups: snap.allowedChatIds.map((chatId) => ({ chatId, allowNonOwner: false, addedAt: 0 })),
       allowGroupPrefixWithoutMention: snap.allowGroupPrefixWithoutMention,
+      allowGroupThreadWithoutMention: snap.allowGroupThreadWithoutMention !== false,
       groupReplyMode: snap.groupReplyMode,
       ownerMode: 'isolated',
       ownerPairing: snap.ownerPairing,
@@ -438,8 +439,8 @@ async function handleToggleGroupNonOwner(botId: string, chatId: string, allowNon
     set(noticeAtom, {
       tone: allowNonOwner ? 'warning' : 'success',
       text: allowNonOwner
-        ? '已开启：该豁免群内其他成员 @机器人 也可触发（始终在群话题内回复，不进 Owner 私聊）。'
-        : '已关闭：该豁免群恢复仅 Owner 可触发。'
+        ? '已开启：该豁免群内其他成员可 @机器人 触发及在已有话题续聊（回复始终留在群内，且禁止管理豁免群或发送本机文件）。'
+        : '已关闭：该豁免群恢复仅 Owner 可触发（非 Owner 未 @ 消息完全静默）。'
     })
   })
 }
@@ -798,10 +799,13 @@ function renderSetupWizard(
               </ListItem>
             ))}
           </List>
-          <Collapsible title="第 2 步：给 Bot 挂 MCP 工具（含 14 个回调与飞书 API 工具）" defaultOpen={!mcpDone}>
+          <Collapsible
+            title={`第 2 步：给 Bot 挂 MCP 工具（含 ${MCP_TOOL_QUICK_REFERENCE.length} 个回调与飞书 API 工具）`}
+            defaultOpen={!mcpDone}
+          >
             <Stack gap="xs">
               <Text size="xs" muted>
-                在终端执行（插件目录和 Bot 名已填好；从旧版升级后请重新执行一次以启用动态 14 工具）：
+                在终端执行（插件目录和 Bot 名已填好；从旧版升级后请重新执行一次以启用动态 {MCP_TOOL_QUICK_REFERENCE.length} 工具）：
               </Text>
               <CodeView
                 code={buildMcpToolCommand(setupInfo.mcpBridgePath, bot.defaultTargetBot)}
@@ -1070,9 +1074,42 @@ function renderGroupsTab(bot: FeishuBotRuntimeSnapshot, busy: string | null): Or
   const fetched = read(fetchedChatsAtom)
   const fetchedForBot = fetched && fetched.botId === bot.id ? fetched : null
   const exemptIds = new Set(bot.exemptGroups.map((g) => g.chatId))
+  const autoReplyThreads = bot.allowGroupThreadWithoutMention !== false
 
   return (
     <Stack gap="md">
+      <Card
+        title="话题内免 @ 自动续聊"
+        description="在豁免群已开启的 Bot 话题中直接回复，无需每次重新 @机器人"
+      >
+        <Stack gap="sm">
+          <Switch
+            label="豁免群话题内免 @ 自动续聊"
+            checked={autoReplyThreads}
+            disabled={busy !== null}
+            onChange={(checked) =>
+              void handlePatchBotImmediate(
+                bot.id,
+                { allowGroupThreadWithoutMention: checked },
+                checked
+                  ? '已开启：豁免群内已有话题支持免 @ 自动续聊（多 Bot 自动仲裁防抢答，显式 @他人/@所有人 自动退让）。'
+                  : '已关闭：豁免群内话题续聊需重新 @机器人。'
+              )
+            }
+          />
+          <Callout tone="neutral" icon="info" title={`依赖权限：${GROUP_MSG_SCOPE}`}>
+            <Stack gap="xs">
+              <Text size="xs" muted>
+                免 @ 续聊、Owner 免 @ 前缀触发与群内引用上下文均需开通 <Code>{GROUP_MSG_SCOPE}</Code> 并发布版本；同群多 Bot 自动按被回复卡片与最新活跃归属仲裁，不会抢答。
+              </Text>
+              {bot.groupMsgScopeUrl ? (
+                <Link href={bot.groupMsgScopeUrl}>一键补开 im:message.group_msg 权限</Link>
+              ) : null}
+            </Stack>
+          </Callout>
+        </Stack>
+      </Card>
+
       <Card
         title="豁免群组（白名单）"
         description={`豁免群内直接 @机器人 即可触发 ${bot.defaultTargetBot}，无需 /${bot.defaultTargetBot} 前缀`}
@@ -1193,7 +1230,7 @@ function renderGroupsTab(bot: FeishuBotRuntimeSnapshot, busy: string | null): Or
                     </Row>
                     {group.allowNonOwner ? (
                       <Text size="xs" tone="warning">
-                        非 Owner 成员必须 @机器人 触发，负载标注 Group Member，回复始终留在群话题内。
+                        非 Owner 成员可 @机器人 触发（开启话题免 @ 后也可在已有话题续聊），负载标注 Group Member，回复始终留在群内，且禁止修改豁免群或发送本机文件。
                       </Text>
                     ) : null}
                   </Stack>
@@ -1466,15 +1503,25 @@ function renderConfigTab(
           <Separator />
           <Stack gap="xs">
             <Text size="xs" muted>
-              扩展飞书 API 权限（拉群 / 加成员 / 查群列表 / 查用户 ID）：{EXTENDED_SCOPE_SUMMARY}
+              全量扩展权限（{ALL_EXTENDED_SCOPE_LIST.length} 项：群聊 / 文件上传 / 通讯录查人 / 群消息）：{EXTENDED_SCOPE_SUMMARY}
             </Text>
             {bot.extendedScopesUrl ? (
-              <Link href={bot.extendedScopesUrl}>一键补齐飞书 API 扩展权限</Link>
+              <Stack gap="xs">
+                <Link href={bot.extendedScopesUrl}>
+                  {`一键补齐全部 ${ALL_EXTENDED_SCOPE_LIST.length} 项飞书扩展权限`}
+                </Link>
+                {bot.groupMsgScopeUrl ? (
+                  <Link href={bot.groupMsgScopeUrl}>仅补开群消息权限（im:message.group_msg）</Link>
+                ) : null}
+              </Stack>
             ) : (
               <Text size="xs" muted>
                 配置 App ID 后可生成直达飞书开放平台的一键补权限链接。
               </Text>
             )}
+            <Text size="xs" muted>
+              通讯录查人同时受飞书后台「权限管理 → 通讯录权限范围」限制；若仅授权部分部门，插件会自动降级按已授权范围查询。
+            </Text>
           </Stack>
           <Collapsible title={`全部 ${MCP_TOOL_QUICK_REFERENCE.length} 个 MCP 工具速览`} defaultOpen={false}>
             <List label="MCP 工具速览">

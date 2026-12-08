@@ -11,7 +11,7 @@
  * worker restarts and ephemeral port changes are completely transparent to the Bot.
  *
  * `tools/list` queries `${runtime.callbackUrl}/mcp` dynamically (falling back to the
- * built-in 14-tool manifest when the worker is offline). `tools/call` forwards JSON-RPC
+ * built-in 19-tool manifest when the worker is offline). `tools/call` forwards JSON-RPC
  * directly to `${runtime.callbackUrl}/mcp` and optionally attaches `x-orca-session-id`
  * when `ORCA_SESSION_ID` is present in the environment.
  */
@@ -100,12 +100,13 @@ const FALLBACK_TOOLS = [
   {
     name: 'lark_api_list_bots',
     description:
-      'List all configured Feishu bot instances (bot_id, display name, app_id, domain, connection state, default Orca bot). Never exposes secrets or webhook URLs.',
+      'List all configured Feishu bot instances (bot_id, display name, app_id, bot_open_id, domain, connection state, default Orca bot, Owner/exempt metadata). Never exposes secrets, webhook URLs, or Owner open_id.',
     inputSchema: { type: 'object', properties: {}, required: [] }
   },
   {
     name: 'lark_chat_create',
-    description: 'Create a new Feishu group chat via POST /open-apis/im/v1/chats.',
+    description:
+      'Create a new Feishu group chat via POST /open-apis/im/v1/chats (supports include_owner, smart bot_id_list resolution, and auto_exempt).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -118,24 +119,33 @@ const FALLBACK_TOOLS = [
         user_id_type: { type: 'string' },
         chat_mode: { type: 'string' },
         chat_type: { type: 'string' },
-        external: { type: 'boolean' }
+        external: { type: 'boolean' },
+        include_owner: { type: 'boolean' },
+        auto_exempt: { type: 'boolean' },
+        allow_non_owner: { type: 'boolean' }
       },
       required: ['name']
     }
   },
   {
     name: 'lark_chat_add_members',
-    description: 'Add users or bots to a Feishu group chat via POST /open-apis/im/v1/chats/:chat_id/members.',
+    description:
+      'Add users and/or bots to a Feishu group chat via POST /open-apis/im/v1/chats/:chat_id/members (auto-splits users and bots, auto-syncs exemptGroups for invited managed bots).',
     inputSchema: {
       type: 'object',
       properties: {
         ...BOT_IDENTITY_PROPS,
         chat_id: { type: 'string' },
         id_list: { type: 'array', items: { type: 'string' } },
+        user_id_list: { type: 'array', items: { type: 'string' } },
+        bot_id_list: { type: 'array', items: { type: 'string' } },
         member_id_type: { type: 'string' },
-        succeed_type: { type: 'integer' }
+        user_id_type: { type: 'string' },
+        succeed_type: { type: 'integer' },
+        auto_exempt: { type: 'boolean' },
+        allow_non_owner: { type: 'boolean' }
       },
-      required: ['chat_id', 'id_list']
+      required: ['chat_id']
     }
   },
   {
@@ -213,6 +223,26 @@ const FALLBACK_TOOLS = [
     }
   },
   {
+    name: 'lark_file_send',
+    description:
+      'Upload a local file (<= 30 MB) via POST /open-apis/im/v1/files and send it as a Feishu file message (Owner sessions only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS,
+        file_path: { type: 'string' },
+        file_name: { type: 'string' },
+        file_type: { type: 'string', enum: ['opus', 'mp4', 'pdf', 'doc', 'xls', 'ppt', 'stream'] },
+        receive_id: { type: 'string' },
+        receive_id_type: { type: 'string' },
+        reply_to_message_id: { type: 'string' },
+        reply_in_thread: { type: 'boolean' },
+        caption: { type: 'string' }
+      },
+      required: ['file_path']
+    }
+  },
+  {
     name: 'lark_user_batch_get_id',
     description: 'Resolve Feishu user IDs from emails and/or mobiles via contact/v3/users/batch_get_id.',
     inputSchema: {
@@ -238,6 +268,75 @@ const FALLBACK_TOOLS = [
         user_id_type: { type: 'string' }
       },
       required: ['user_id']
+    }
+  },
+  {
+    name: 'lark_contact_list_departments',
+    description:
+      'List Feishu organization departments via Contact v3 using tenant_access_token (with contact/v3/scopes fallback).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS,
+        department_id: { type: 'string' },
+        department_id_type: { type: 'string' },
+        fetch_child: { type: 'boolean' },
+        page_size: { type: 'integer' },
+        page_token: { type: 'string' }
+      },
+      required: []
+    }
+  },
+  {
+    name: 'lark_contact_list_users',
+    description:
+      'List or search Feishu users in departments via Contact v3 using tenant_access_token (bounded recursive scan & query filter).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS,
+        department_id: { type: 'string' },
+        department_id_type: { type: 'string' },
+        user_id_type: { type: 'string' },
+        query: { type: 'string' },
+        include_sub_departments: { type: 'boolean' },
+        page_size: { type: 'integer' },
+        page_token: { type: 'string' },
+        max_results: { type: 'integer' }
+      },
+      required: []
+    }
+  },
+  {
+    name: 'lark_exempt_groups_list',
+    description:
+      'List exempt (allowlisted) groups and non-@ thread auto-reply settings for configured Feishu bots (Owner sessions only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS
+      },
+      required: []
+    }
+  },
+  {
+    name: 'lark_exempt_groups_update',
+    description:
+      'Dynamically add, remove, or update exempt groups and/or bot-level non-@ thread auto-reply settings (Owner sessions only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS,
+        action: { type: 'string', enum: ['add', 'remove', 'update'] },
+        bot_ids: { type: 'array', items: { type: 'string' } },
+        all_bots: { type: 'boolean' },
+        chat_id: { type: 'string' },
+        label: { type: 'string' },
+        name: { type: 'string' },
+        allow_non_owner: { type: 'boolean' },
+        auto_reply_threads: { type: 'boolean' }
+      },
+      required: ['action']
     }
   }
 ]

@@ -7,9 +7,9 @@
 | ![Lark Bot Bridge status and owner pairing](docs/screenshot-status.png) | ![Lark Bot Bridge settings and recent requests](docs/screenshot-settings-requests.png) |
 
 - **多飞书机器人并发管理**：单个插件可同时维护多个飞书自建应用实例（各自独立 WebSocket 长连接、独立 `App Secret`、独立 Webhook 路由、独立豁免群组）；支持「仅本 Bot 独立认主」或「同租户共享 Owner（基于 `union_id`）」；全部 `App Secret` 与 `Webhook URL` 均加密存于 Orca `secrets:own`（从 v1 升级时自动无损迁移并清理明文设置）。
-- **豁免群组（白名单群）直 `@Bot` 触发**：在右侧面板「豁免群」分页可一键拉取机器人已加入的群聊（缺权限时给出一键补权限链接并平滑降级手动输入）；豁免群内直接 `@机器人 <需求>` 即可触发默认 Orca Bot（无需 `/<BotName>`），带 `/<BotName>` 可覆盖路由，话题内续聊自动继承原 Bot；支持按群 opt-in 开启「允许群内其他成员 @触发」（默认仅 Owner，开启后负载标记 `sender_role: "member"` 且回复始终留在群话题内、永不串入 `owner-dm`）。
+- **豁免群组（白名单群）直 `@Bot` 触发 + 话题免 `@` 自动续聊**：在右侧面板「豁免群」分页可一键拉取机器人已加入的群聊（缺权限时给出一键补权限链接并平滑降级手动输入）；豁免群内直接 `@机器人 <需求>` 即可触发默认 Orca Bot（无需 `/<BotName>`），带 `/<BotName>` 可覆盖路由；**默认开启「豁免群话题内免 `@` 自动续聊」**（`allowGroupThreadWithoutMention`，需 `im:message.group_msg` 权限），在已开启的 Bot 话题中直接回复即可继续对话并自动继承原路由，同群多飞书 Bot 通过 3 级确定性全序仲裁防止抢答，显式 `@他人`/`@所有人` 自动静默退让；支持按群 opt-in 开启「允许群内其他成员 @触发」（默认仅 Owner，开启后负载标记 `sender_role: "member"` 且回复始终留在群话题内、永不串入 `owner-dm`）。
 - **飞书 + Orca 双向话题会话复用**：同一飞书话题或引用回复内的多轮对话自动绑定到同一个 Orca Bot 会话：首轮经 Webhook 建联并绑定 `chatSessionId`，后续轮次通过本地 `orca agent send` 原地续聊，不再反复新建 `Feishu Bot Bridge run N+1`；原会话未挂载时后台静默 `orca bot chats open` 恢复，已关闭/删除时自动清空旧绑定并降级 Webhook 重建；飞书侧自动 `reply_in_thread` 留在原话题内。
-- **14 个飞书 MCP 工具（含 10 个 OpenAPI 工具）**：在原有 4 个桥接回调/主动推送工具基础上，新增 `lark_api_list_bots`、`lark_chat_create` / `add_members` / `list` / `get` / `members`、`lark_message_send`（支持 `markdown` 自动卡片包装）/ `reply`、`lark_user_batch_get_id` / `get`，支持多 Bot 身份路由（`bot_id` / `app_id` / `conversation_key`）与缺权限（`99991672`）结构化一键补齐链接；`scripts/mcp-bridge.mjs` 动态拉取工具清单，Bot 全程零接触飞书密钥。
+- **19 个飞书 MCP 工具（含通讯录查人、文件上传发送、自动豁免与动态管理）**：在原有 4 个桥接回调/主动推送工具基础上，提供 `lark_api_list_bots`、`lark_chat_create`（默认自动带 Owner、解析 Bot 并自动生效豁免群）/ `add_members`（自动拆分人/Bot 请求并同步托管 Bot 豁免群）/ `list` / `get` / `members`、`lark_message_send` / `reply`、**`lark_file_send`**（上传 <=30MB 本机文件并发送附件）、`lark_user_batch_get_id` / `get`、**`lark_contact_list_departments` / `lark_contact_list_users`**（纯 `tenant_access_token` 通讯录查人 + 部分权限范围自动降级）、**`lark_exempt_groups_list` / `lark_exempt_groups_update`**（动态管理豁免群与免 `@` 续聊开关）；支持四层防非 Owner 提权安全校验与缺权限（`99991672`）一键补齐链接，`scripts/mcp-bridge.mjs` 动态拉取工具清单，Bot 全程零接触飞书密钥。
 - **确定性双向通信与跨会话上下文**：保留 `webhook.call` 指数退避自动重试、`lark_bridge_notify` 主动推送、超时后迟到结果补发、合并转发/引用消息展开（不可信围栏隔离 + 发送者匿名化）、一键创建飞书机器人与 4-Tab 窄侧栏接入向导。
 
 ---
@@ -42,15 +42,19 @@
    - `im:message:send_as_bot` — 以机器人身份发送/回复消息及更新卡片
    - `im:message.p2p_msg:readonly` — 接收用户发给机器人的私聊消息
    - `im:message.group_at_msg:readonly` — *(可选)* 仅当开启白名单群 `@机器人 /<BotName>` 时需要（无需敏感的全群消息读取权限）
-   - `im:message.group_msg` — *(可选，敏感)* 以下两种场景需要：① 开启 `allowGroupPrefixWithoutMention`（Owner 免 @ 触发）；② 在群里**引用消息**触发时读取被引用内容（飞书要求机器人身份 `GET` 群消息必须具备该权限）。开通后机器人会收到所在群的全部消息，插件对白名单外群聊与非 Owner 未 @ 的消息一律静默丢弃（不回复、不写存储）。仅开通 @ 消息权限时，群内引用上下文降级为一行提示；私聊的引用与合并转发不需要它
+   - `im:message.group_msg` — *(可选，敏感；面板「豁免群」与「配置」页均提供一键补开链接)* 以下三种场景需要：① 豁免群话题内免 `@` 自动续聊（`allowGroupThreadWithoutMention`，默认开启）；② 开启 `allowGroupPrefixWithoutMention`（Owner 免 `@` 触发 `/<BotName>`）；③ 在群里**引用消息**触发时读取被引用内容。开通后机器人会收到所在群的全部消息，插件对白名单外群聊、纯人类闲聊、非 Owner 未 `@`（未开 `allowNonOwner` 时）及显式 `@他人`/`@所有人` 的消息一律静默丢弃（不回复、不写存储）。
    - `im:message.reactions:write_only` — *(可选)* `OnIt` → `DONE` 表情反馈（缺失时自动降级，不影响主流程）
-   - **扩展飞书 API 租户权限（按需开通，面板「配置」页提供一键补齐链接）**：
+   - **扩展飞书 API 租户权限（按需开通，面板「配置」页提供一键全选全部 10 项扩展+群消息权限的直达链接）**：
      - `im:chat:readonly` — 拉取机器人已加入群列表（面板勾选豁免群 & `lark_chat_list` / `lark_chat_get`）
      - `im:chat:create` — 创建飞书群聊（`lark_chat_create`）
      - `im:chat.members:write_only` — 拉人或机器人入群（`lark_chat_add_members`）
      - `im:chat.members:read` — 读取群成员列表（`lark_chat_members`）
+     - `im:resource` — 上传本机文件附件至飞书（`lark_file_send`，单文件上限 30 MB）
+     - `contact:contact.base:readonly` — 基础通讯录权限（`lark_contact_list_departments` / `lark_contact_list_users` / `contact/v3/scopes`）
+     - `contact:department.base:readonly` — 读取部门基础信息（`lark_contact_list_departments`）
      - `contact:user.id:readonly` — 按邮箱/手机号反查用户 ID（`lark_user_batch_get_id`）
-     - `contact:user.base:readonly` — 查询用户基础信息（`lark_user_get`）
+     - `contact:user.base:readonly` — 查询用户基础信息与通讯录成员资料（`lark_user_get` / `lark_contact_list_users`）
+     - *(提示：通讯录查人同时受开发者后台「权限管理 → 通讯录权限范围」约束；若仅授权部分部门而非全员，插件遇 `40003`/`40004` 会自动降级通过 `contact/v3/scopes` 查询已授权部门与成员。)*
 3. **事件与回调**：
    - 订阅方式选择 **「使用长连接接收事件（Persistent Connection）」**（无需公网域名与回调地址）
    - 订阅事件：**`im.message.receive_v1`**（接收消息 v2.0）
@@ -98,7 +102,7 @@ orca plugin dev load ./orca-lark-bot --json
 orca bot tools add "node '<PLUGIN_DIR>/scripts/mcp-bridge.mjs'" --name lark-bridge --bot <BotName> --json
 ```
 
-> **从 v1 升级说明**：如果你此前安装过旧版 `lark-bot-bridge`，Bot 中已注册的 `lark-bridge` MCP 脚本可能仍指向旧安装哈希目录。升级插件后，打开右侧面板「概览 → 接入向导」，复制最新的 `orca bot tools add` 命令重新执行一次，即可立即启用新版动态 `tools/list` 与全部 14 个工具。
+> **从 v1 升级说明**：如果你此前安装过旧版 `lark-bot-bridge`，Bot 中已注册的 `lark-bridge` MCP 脚本可能仍指向旧安装哈希目录。升级插件后，打开右侧面板「概览 → 接入向导」，复制最新的 `orca bot tools add` 命令重新执行一次，即可立即启用新版动态 `tools/list` 与全部 19 个工具。
 
 ### Step 2：创建 Bot `webhook.call` 自动化并复制 URL（一次性）
 
@@ -115,7 +119,7 @@ orca automations create \
 
 然后在 Orca 界面打开该自动化卡片，点击 **Copy URL**，粘贴到面板「配置」或「接入向导」保存（将加密写入 `secrets:own`）。
 
-### Bot 可用的 14 个 MCP 工具
+### Bot 可用的 19 个 MCP 工具
 
 | 工具 | 参数（OpenAPI 工具均支持可选 `bot_id?`/`app_id?`/`conversation_key?`） | 说明 |
 | --- | --- | --- |
@@ -123,18 +127,25 @@ orca automations create \
 | `lark_bridge_complete` | `request_id`, `answer` | 回传最终 Markdown 答复；若请求已超时，则以**新消息**发到原会话（`delivery: "new_message"`），仅送达一次 |
 | `lark_bridge_fail` | `request_id`, `error` | 标记失败并展示错误；超时后调用同样以新消息送达 |
 | `lark_bridge_notify` | `conversation_key`, `text` | **主动推送**：不绑定 `request_id`，随时往 `conversation_key` 对应的飞书会话发一条新的 Markdown 卡片消息 |
-| `lark_api_list_bots` | *(无必填参数)* | 列出所有已配置的飞书 Bot 实例元数据（`bot_id`、`name`、`app_id`、状态等，不含任何密钥） |
-| `lark_chat_create` | `name`, `description?`, `user_id_list?`, `bot_id_list?`, `owner_id?`, `user_id_type?`, `chat_mode?`, `chat_type?`, `external?` | 创建飞书群聊（需 `im:chat:create`） |
-| `lark_chat_add_members` | `chat_id`, `id_list`, `member_id_type?`, `succeed_type?` | 拉用户或机器人进群（需 `im:chat.members:write_only`） |
+| `lark_api_list_bots` | *(无必填参数)* | 列出所有已配置的飞书 Bot 实例元数据（`bot_id`、`name`、`app_id`、`bot_open_id`、`has_owner`、`allow_group_thread_without_mention`、`exempt_groups_count` 等，绝不暴露密钥或 Owner open_id） |
+| `lark_chat_create` | `name`, `description?`, `user_id_list?`, `bot_id_list?`, `owner_id?`, `user_id_type?`, `chat_mode?`, `chat_type?`, `external?`, `include_owner?`, `auto_exempt?`, `allow_non_owner?` | 创建飞书群聊（需 `im:chat:create`）。默认 `include_owner=true` 自动合并 Owner，`bot_id_list` 支持 `app_id`/`bot_id`/Bot 名并自动过滤自身，成功后默认自动为创建者+被拉托管 Bot 生效豁免群（仅 Owner 会话） |
+| `lark_chat_add_members` | `chat_id`, `id_list?`, `user_id_list?`, `bot_id_list?`, `member_id_type?`, `user_id_type?`, `succeed_type?`, `auto_exempt?`, `allow_non_owner?` | 拉人/拉 Bot 入群（需 `im:chat.members:write_only`）。自动拆分人类（`user_id_type`）与机器人（`member_id_type=app_id`）两次请求并汇总结果；成功拉入的托管 Bot 默认自动同步加入该群豁免名单（仅 Owner 会话） |
 | `lark_chat_list` | `page_size?`, `page_token?`, `sort_type?` | 列出机器人已加入的群聊（需 `im:chat:readonly`） |
 | `lark_chat_get` | `chat_id`, `user_id_type?` | 查询指定群聊详情（需 `im:chat:readonly`） |
 | `lark_chat_members` | `chat_id`, `member_id_type?`, `page_size?`, `page_token?` | 查询群成员列表（需 `im:chat.members:read` 或 `im:chat:readonly`） |
 | `lark_message_send` | `receive_id`, `receive_id_type?`, `msg_type?` (`text`\|`post`\|`interactive`\|`markdown`), `content`, `uuid?` | 发送飞书消息（`markdown` 自动包装为 JSON 2.0 卡片并守住 28KB 预算） |
 | `lark_message_reply` | `message_id`, `msg_type?`, `content`, `reply_in_thread?`, `uuid?` | 回复指定飞书消息，支持 `reply_in_thread: true` |
+| `lark_file_send` | `file_path`, `file_name?`, `file_type?`, `receive_id?`, `receive_id_type?`, `reply_to_message_id?`, `reply_in_thread?`, `caption?` | 上传本机文件（<= 30 MB）并发送飞书文件附件（需 `im:resource`）。支持按 `conversation_key` 自动解析目标会话/话题并写回出站锚点，支持附带 `caption` 说明文案；**仅 Owner 会话可调用** |
 | `lark_user_batch_get_id` | `emails?`, `mobiles?`, `user_id_type?`, `include_resigned?` | 按邮箱/手机号批量查飞书用户 ID（需 `contact:user.id:readonly`） |
 | `lark_user_get` | `user_id`, `user_id_type?` | 查询单个用户基础资料（需 `contact:user.base:readonly`） |
+| `lark_contact_list_departments` | `department_id?`, `department_id_type?`, `fetch_child?`, `page_size?`, `page_token?` | 基于 `tenant_access_token` 查询通讯录部门列表（遇 `40003`/`40004` 自动降级 `contact/v3/scopes`） |
+| `lark_contact_list_users` | `department_id?`, `department_id_type?`, `user_id_type?`, `query?`, `include_sub_departments?`, `page_size?`, `page_token?`, `max_results?` | 基于 `tenant_access_token` 按部门或关键词检索成员（有界递归、自动去重与精简投影，支持部分通讯录范围自动降级） |
+| `lark_exempt_groups_list` | `bot_id?`, `app_id?`, `conversation_key?` | 查看全部或指定 Bot 的豁免群清单与话题免 `@` 状态（**仅 Owner 会话**） |
+| `lark_exempt_groups_update` | `action` (`add`\|`remove`\|`update`), `bot_id?`/`app_id?`/`conversation_key?`/`bot_ids?`/`all_bots?`, `chat_id?`, `label?`/`name?`, `allow_non_owner?`, `auto_reply_threads?` | 动态增删改豁免群及 Bot 级免 `@` 续聊开关，原子持久化并立即刷新右侧面板（**仅 Owner 会话**） |
 
-> **多 Bot 身份路由与权限提示**：配置单个飞书 Bot 时 OpenAPI 工具自动命中；配置多个飞书 Bot 时按 `bot_id` → `app_id` → `conversation_key` 解析，未指定时返回 `ambiguous_bot` 与 `available_bots`。若飞书返回 `99991672` 缺权限，工具直接返回 `missing_scopes` 与一键补齐 `apply_url`。
+> **多 Bot 身份路由、权限提示与防提权安全边界**：
+> - **多 Bot 路由**：配置单个飞书 Bot 时 OpenAPI 工具自动命中；配置多个飞书 Bot 时按 `bot_id` → `app_id` → `conversation_key` 解析，未指定时返回 `ambiguous_bot` 与 `available_bots`。若飞书返回 `99991672` 缺权限，工具直接返回 `missing_scopes` 与一键补齐 `apply_url`。
+> - **四层防非 Owner 提权校验**：`lark_exempt_groups_list`、`lark_exempt_groups_update`、`lark_file_send` 以及 `lark_chat_create` / `lark_chat_add_members` 的 `auto_exempt` 自动生效逻辑均受四层鉴权保护——基于显式 `request_id`/`conversation_key`、由 `scripts/mcp-bridge.mjs` 注入的不可伪造 `x-orca-session-id` 请求头（含首轮 Webhook 2s 未绑定窗口按需校验 / fail-closed 拦截）及在途 `member` 检测，彻底防止豁免群非 Owner 成员借提示词注入修改白名单或读取外发宿主机文件。
 
 `lark_bridge_notify` 说明：
 
@@ -170,8 +181,8 @@ orca automations create \
    - **全量加密存储**：`App Secret` 与全部默认/附加路由 `Webhook URL` 均写入 Orca `secrets:own`（OS Keyring），面板所有敏感输入均为 `password` 且提交即清；从 v1 升级时自动无损迁移并在验证成功后清理 `settings.json` 中的明文 URL。
 2. **豁免群组（「豁免群」页）**：
    - 可点击「拉取机器人已加入群列表」一键勾选加入（缺 `im:chat:readonly` 权限时给出补齐链接并平滑降级手动输入 `chat_id`）。
-   - 豁免群内直接 `@机器人 <需求>` 即可触发默认 Orca Bot；附带 `/<BotName>` 可覆盖目标 Bot；话题内续聊未指定时自动继承该话题原 Bot。
-   - 每个豁免群默认仅 Owner 可触发（`allowNonOwner: false`）；按群显式开启「允许群内其他成员 @触发」后，群成员需 `@机器人` 触发（永不支持免 `@`），负载标记 `sender_role: "member"` / `Group Member`，回复始终留在群话题内、绝不串入 `owner-dm`。
+   - 豁免群内直接 `@机器人 <需求>` 即可触发默认 Orca Bot；附带 `/<BotName>` 可覆盖目标 Bot；在已开启的 Bot 话题中直接回复即可免 `@` 自动续聊（默认开启，依赖 `im:message.group_msg`），未指定时自动继承该话题原 Bot，多 Bot 同群通过 3 级确定性仲裁防止抢答，显式 `@他人`/`@所有人` 时自动退让。
+   - 每个豁免群默认仅 Owner 可触发（`allowNonOwner: false`，非 Owner 未 `@` 话题消息完全静默）；按群显式开启「允许群内其他成员 @触发」后，群成员可 `@机器人` 触发并在已有话题续聊，负载标记 `sender_role: "member"` / `Group Member`，回复始终留在群话题内、绝不串入 `owner-dm`，且禁止修改豁免群或发送本机文件。
 3. **飞书 + Orca 双向话题会话复用（「配置 → 高级」默认开启）**：
    - 群聊及话题/引用内的回复始终 `reply_in_thread: true` 留在原话题内；私聊顶层新消息开启新话题，引用回复继续原话题。
    - 首轮走 Webhook 建联并异步（及经 `x-orca-session-id` 快路径）绑定 `chatSessionId`；后续轮次先检查会话状态（未挂载时静默 `orca bot chats open` 恢复），再通过 `orca agent send` 原地续聊，请求流展示 `Reused` 徽章；若原会话在 Orca 中已关闭或被删，自动降级 Webhook 重建并绑定新会话。
@@ -193,6 +204,7 @@ orca automations create \
 
 | 设置 | 默认 | 说明 |
 | :--- | :--- | :--- |
+| `allowGroupThreadWithoutMention` | `true` | 按飞书 Bot 实例独立开关：在豁免群已有 Bot 话题内直接回复即可免 `@` 自动续聊（需 `im:message.group_msg`）；同群多 Bot 按回复卡片 `botMessageIds` → 非根子消息 → 话题最新活跃自动仲裁防抢答，显式 `@他人`/`@所有人` 时自动静默退让。 |
 | `allowGroupPrefixWithoutMention` | `false` | 开启后，白名单群内**仅已配对 Owner** 可直接发送 `/<BotName> <需求>`（如 `/Rotta 看下构建`、`/ayuta 修一下 flaky test`）触发，无需 `@机器人`。需 `im:message.group_msg` 权限；其他成员未 @ 的消息静默忽略。 |
 | `groupReplyMode` | `in-place` | `owner-dm`：群聊触发的请求不在群内加表情或发卡片，进度 / 结果 / 失败 / 超时卡片全部发到 Owner 与机器人的私聊（优先 `ownerDmChatId`，缺失或失败时改用 Owner `open_id`），卡片附「回到来源群聊」按钮（`https://applink.feishu.cn/client/chat/open?openChatId=<chat_id>`，Lark 为 `applink.larksuite.com`）。私聊请求不受影响。 |
 

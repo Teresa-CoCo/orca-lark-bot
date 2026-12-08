@@ -233,6 +233,7 @@ export default defineCheck({
               { chatId: 'oc_dev_chat', name: '研发协作小群', allowNonOwner: true, addedAt: NOW - 300_000 }
             ],
             allowGroupPrefixWithoutMention: false,
+            allowGroupThreadWithoutMention: true,
             groupReplyMode: 'in-place',
             ownerMode: 'isolated',
             ownerPairing: { ownerOpenId: 'ou_example_owner', pairedAt: NOW - 3_600_000 },
@@ -264,6 +265,7 @@ export default defineCheck({
             extraRoutes: [],
             exemptGroups: [],
             allowGroupPrefixWithoutMention: false,
+            allowGroupThreadWithoutMention: false,
             groupReplyMode: 'in-place',
             ownerMode: 'isolated',
             ownerPairing: { ownerOpenId: 'ou_example_owner', pairedAt: NOW - 3_600_000 },
@@ -316,6 +318,7 @@ export default defineCheck({
             extraRoutes: [],
             exemptGroups: [],
             allowGroupPrefixWithoutMention: false,
+            allowGroupThreadWithoutMention: false,
             groupReplyMode: 'in-place',
             ownerMode: 'shared',
             ownerPairing: { ownerOpenId: 'ou_example_owner_b', pairedAt: NOW - 1_800_000 },
