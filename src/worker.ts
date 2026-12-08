@@ -1,6 +1,6 @@
 // Orca trusted-worker entry for Lark Bot Bridge.
 // Runs one or more persistent Feishu WebSocket transports + a shared authenticated loopback
-// callback & MCP server (14 tools), persists dedupe/bindings/owner/v2 bot profiles in orca.storage,
+// callback & MCP server (19 tools), persists dedupe/bindings/owner/v2 bot profiles in orca.storage,
 // stores all App Secrets & Webhook URLs in orca.secrets, updates Orca's status bar, and answers
 // the right-sidebar TSX panel via orca.panels.handle.
 
@@ -8,7 +8,13 @@ import type { Disposable, JsonValue } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { writeBoundedValue } from './bounded-storage'
 import { LocalCallbackServer, type CallbackHandlers } from './bot/callback-server'
-import { EXTENDED_API_TENANT_SCOPES, type FeishuApiBotContext, type FeishuMcpToolsProvider } from './bot/mcp-tools'
+import {
+  EXTENDED_API_TENANT_SCOPES,
+  type BotExemptGroupsSummary,
+  type ConversationFileTarget,
+  type FeishuApiBotContext,
+  type FeishuMcpToolsProvider
+} from './bot/mcp-tools'
 import { CliOrcaSessionClient, type OrcaSessionClient } from './bot/orca-session-client'
 import { OrcaWebhookDispatcher, type BotDispatcher } from './bot/webhook-dispatcher'
 import { BridgeEngine, type BotEngineConfig } from './bridge-engine'
@@ -16,8 +22,10 @@ import { parseAllowedChatIds } from './guard'
 import {
   AppRegistrationClient,
   AppRegistrationError,
+  buildGroupMsgScopeUrl,
   buildMinimalAddons,
   buildPrefillUrl,
+  GROUP_MSG_TENANT_SCOPE,
   openBaseForBrand,
   type AppRegistrationClientOptions,
   type AppRegistrationResult,
@@ -218,6 +226,7 @@ function makeDefaultFallbackProfile(settings: BridgeSettings, now: number): Feis
       addedAt: now
     })),
     allowGroupPrefixWithoutMention: settings.allowGroupPrefixWithoutMention,
+    allowGroupThreadWithoutMention: true,
     groupReplyMode: settings.groupReplyMode,
     ownerMode: 'isolated',
     ownerPairing: {},
@@ -413,6 +422,7 @@ export class BridgeWorkerController {
       extraRoutes: profile.extraRoutes,
       exemptGroups: profile.exemptGroups,
       allowGroupPrefixWithoutMention: profile.allowGroupPrefixWithoutMention,
+      allowGroupThreadWithoutMention: profile.allowGroupThreadWithoutMention !== false,
       groupReplyMode: profile.groupReplyMode,
       ownerMode: profile.ownerMode,
       transport: rt.transport,
@@ -421,8 +431,9 @@ export class BridgeWorkerController {
       ...(profile.appId.trim()
         ? {
             extendedScopesUrl: buildPrefillUrl(profile.domain, profile.appId.trim(), {
-              scopes: { tenant: [...EXTENDED_API_TENANT_SCOPES], user: [] }
-            })
+              scopes: { tenant: [...EXTENDED_API_TENANT_SCOPES, GROUP_MSG_TENANT_SCOPE], user: [] }
+            }),
+            groupMsgScopeUrl: buildGroupMsgScopeUrl(profile.domain, profile.appId.trim())
           }
         : {})
     }
@@ -471,6 +482,169 @@ export class BridgeWorkerController {
     return { ...this.pluginDirInfo, mcpLastSeenAt: this.mcpLastSeenAt }
   }
 
+  private listExemptGroupsSummary(botIds?: string[]): BotExemptGroupsSummary[] {
+    const filterSet = botIds && botIds.length > 0 ? new Set(botIds) : null
+    return this.getBotsConfig()
+      .bots.filter((p) => !filterSet || filterSet.has(p.id))
+      .map((p) => ({
+        bot_id: p.id,
+        name: p.name,
+        app_id: p.appId,
+        allow_group_thread_without_mention: p.allowGroupThreadWithoutMention !== false,
+        exempt_groups: p.exemptGroups.map((g) => ({
+          chat_id: g.chatId,
+          ...(g.name ? { name: g.name } : {}),
+          allow_non_owner: g.allowNonOwner === true,
+          added_at: g.addedAt
+        }))
+      }))
+  }
+
+  private async mutateExemptGroupsInternal(input: {
+    action: 'add' | 'remove' | 'update'
+    botIds: string[]
+    chatId?: string
+    name?: string
+    allowNonOwner?: boolean
+    autoReplyThreads?: boolean
+    preserveExistingOnAdd?: boolean
+  }): Promise<{ ok: true; updated_bot_ids: string[]; bots: BotExemptGroupsSummary[] }> {
+    const cleanChatId = input.chatId?.trim()
+    const cleanName = input.name !== undefined ? input.name.trim() : undefined
+    const targetSet = new Set(input.botIds)
+    const now = this.nowMs()
+    const updatedBotIds: string[] = []
+    let defaultBotGroupsChanged: ExemptGroupEntry[] | null = null
+
+    await this.store.updateBotsConfig((current) => {
+      const base = current ?? this.getBotsConfig()
+      const next = structuredClone(base)
+      for (let i = 0; i < next.bots.length; i++) {
+        const bot = next.bots[i]
+        if (!targetSet.has(bot.id)) continue
+        let groups = [...bot.exemptGroups]
+        let groupsModified = false
+
+        if (cleanChatId) {
+          const existingIdx = groups.findIndex((g) => g.chatId === cleanChatId)
+          const prev = existingIdx >= 0 ? groups[existingIdx] : undefined
+          if (input.action === 'add') {
+            const resolvedName = input.preserveExistingOnAdd
+              ? (prev?.name || cleanName)
+              : (cleanName !== undefined ? cleanName : prev?.name)
+            const resolvedAllowNonOwner = input.preserveExistingOnAdd
+              ? (prev ? prev.allowNonOwner === true : Boolean(input.allowNonOwner))
+              : (input.allowNonOwner !== undefined ? Boolean(input.allowNonOwner) : (prev?.allowNonOwner === true))
+            const entry: ExemptGroupEntry = {
+              chatId: cleanChatId,
+              ...(resolvedName ? { name: resolvedName } : {}),
+              allowNonOwner: resolvedAllowNonOwner,
+              addedAt: prev?.addedAt ?? now
+            }
+            if (existingIdx >= 0) groups[existingIdx] = entry
+            else groups.push(entry)
+            groupsModified = true
+          } else if (input.action === 'remove') {
+            groups = groups.filter((g) => g.chatId !== cleanChatId)
+            groupsModified = true
+          } else if (input.action === 'update' && prev) {
+            const resolvedName = cleanName !== undefined ? cleanName : prev.name
+            const resolvedAllowNonOwner =
+              input.allowNonOwner !== undefined ? Boolean(input.allowNonOwner) : (prev.allowNonOwner === true)
+            groups[existingIdx] = {
+              chatId: cleanChatId,
+              ...(resolvedName ? { name: resolvedName } : {}),
+              allowNonOwner: resolvedAllowNonOwner,
+              addedAt: prev.addedAt
+            }
+            groupsModified = true
+          }
+        }
+
+        const nextAllowThread =
+          input.autoReplyThreads !== undefined
+            ? input.autoReplyThreads
+            : bot.allowGroupThreadWithoutMention !== false
+
+        next.bots[i] = {
+          ...bot,
+          exemptGroups: groups,
+          allowGroupThreadWithoutMention: nextAllowThread,
+          updatedAt: now
+        }
+        updatedBotIds.push(bot.id)
+        if (bot.id === DEFAULT_FEISHU_BOT_ID && groupsModified) {
+          defaultBotGroupsChanged = groups
+        }
+      }
+      return next
+    })
+
+    if (defaultBotGroupsChanged) {
+      await this.mirrorDefaultProfileToLegacySettings({
+        allowedChatIds: (defaultBotGroupsChanged as ExemptGroupEntry[]).map((g) => g.chatId).join(', ')
+      })
+    }
+
+    this.engine.emitSnapshot()
+    return {
+      ok: true,
+      updated_bot_ids: updatedBotIds,
+      bots: this.listExemptGroupsSummary(updatedBotIds)
+    }
+  }
+
+  private resolveConversationTargetForFileSend(conversationKey: string): ConversationFileTarget | null {
+    const binding = this.store.getBinding(conversationKey)
+    if (!binding) return null
+    const botId = binding.feishuBotId ?? DEFAULT_FEISHU_BOT_ID
+    const profile = this.findBotProfile(botId)
+    if (
+      profile &&
+      profile.groupReplyMode === 'owner-dm' &&
+      binding.chatType === 'group' &&
+      binding.lastSenderRole !== 'member'
+    ) {
+      const owner = this.store.getOwnerState(botId)
+      if (owner.ownerDmChatId) {
+        return {
+          botId,
+          receiveId: owner.ownerDmChatId,
+          receiveIdType: 'chat_id',
+          replyInThread: false,
+          isOwnerDm: true
+        }
+      }
+      if (owner.ownerOpenId) {
+        return {
+          botId,
+          receiveId: owner.ownerOpenId,
+          receiveIdType: 'open_id',
+          replyInThread: false,
+          isOwnerDm: true
+        }
+      }
+    }
+    const anchorMsgId = binding.rootMessageId ?? binding.lastMessageId
+    if (binding.chatType === 'group' && anchorMsgId) {
+      return {
+        botId,
+        receiveId: binding.chatId,
+        receiveIdType: 'chat_id',
+        replyToMessageId: anchorMsgId,
+        replyInThread: true,
+        isOwnerDm: false
+      }
+    }
+    return {
+      botId,
+      receiveId: binding.chatId,
+      receiveIdType: 'chat_id',
+      replyInThread: false,
+      isOwnerDm: false
+    }
+  }
+
   private buildOpenApiProvider(): FeishuMcpToolsProvider {
     return {
       listBots: (): FeishuApiBotContext[] =>
@@ -478,6 +652,7 @@ export class BridgeWorkerController {
           const rt = this.ensureRuntime(profile.id)
           this.refreshOpenApiClient(profile, rt)
           const configured = Boolean(profile.appId.trim() && rt.appSecret?.trim())
+          const ownerState = this.store.getOwnerState(profile.id)
           return {
             descriptor: {
               bot_id: profile.id,
@@ -487,16 +662,35 @@ export class BridgeWorkerController {
               enabled: profile.enabled,
               configured,
               connection_state: rt.transportStatus.state,
-              default_target_bot: profile.defaultTargetBot
+              default_target_bot: profile.defaultTargetBot,
+              ...(rt.transportStatus.botOpenId ? { bot_open_id: rt.transportStatus.botOpenId } : {}),
+              ...(rt.transportStatus.botName ? { bot_name: rt.transportStatus.botName } : {}),
+              has_owner: Boolean(ownerState.ownerOpenId),
+              allow_group_thread_without_mention: profile.allowGroupThreadWithoutMention !== false,
+              exempt_groups_count: profile.exemptGroups.length
             },
-            client: rt.openApiClient
+            client: rt.openApiClient,
+            ownerOpenId: ownerState.ownerOpenId,
+            ownerUnionId: ownerState.ownerUnionId,
+            exemptGroups: profile.exemptGroups
           }
         }),
       resolveBotIdByConversationKey: (conversationKey: string) => {
         const binding = this.store.getBinding(conversationKey)
         if (!binding) return undefined
         return binding.feishuBotId ?? DEFAULT_FEISHU_BOT_ID
-      }
+      },
+      getSharedOwnerUnionId: () => this.store.getSharedOwner().ownerUnionId,
+      authorizeManagementAction: (args, meta) =>
+        this.engine.authorizeManagementCaller({
+          requestId: typeof args.request_id === 'string' ? args.request_id : undefined,
+          conversationKey: typeof args.conversation_key === 'string' ? args.conversation_key : undefined,
+          orcaSessionIdHint: meta?.orcaSessionIdHint
+        }),
+      listExemptGroups: (botIds) => this.listExemptGroupsSummary(botIds),
+      mutateExemptGroups: (input) => this.mutateExemptGroupsInternal(input),
+      resolveConversationTarget: (conversationKey) => this.resolveConversationTargetForFileSend(conversationKey),
+      recordOutboundAnchors: (conversationKey, reply) => this.engine.recordOutboundAnchors(conversationKey, reply)
     }
   }
 
@@ -1298,6 +1492,9 @@ export class BridgeWorkerController {
     if (patch.allowGroupPrefixWithoutMention !== undefined && typeof patch.allowGroupPrefixWithoutMention !== 'boolean') {
       throw new Error('allowGroupPrefixWithoutMention must be a boolean')
     }
+    if (patch.allowGroupThreadWithoutMention !== undefined && typeof patch.allowGroupThreadWithoutMention !== 'boolean') {
+      throw new Error('allowGroupThreadWithoutMention must be a boolean')
+    }
     if (patch.ownerMode !== undefined && !isOwnerMode(patch.ownerMode)) {
       throw new Error('ownerMode must be "isolated" or "shared"')
     }
@@ -1305,31 +1502,39 @@ export class BridgeWorkerController {
       throw new Error('enabled must be a boolean')
     }
 
-    const config = this.getBotsConfig()
-    const idx = config.bots.findIndex((b) => b.id === botId)
-    if (idx === -1) throw Object.assign(new Error(`Unknown Feishu bot: ${botId}`), { code: 'invalid_params' })
-
-    const prev = config.bots[idx]
-    const updated: FeishuBotProfile = {
-      ...prev,
-      ...(typeof patch.name === 'string' && patch.name.trim() ? { name: patch.name.trim() } : {}),
-      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
-      ...(typeof patch.appId === 'string' ? { appId: patch.appId.trim() } : {}),
-      ...(typeof patch.domain === 'string' && patch.domain.trim() ? { domain: patch.domain.trim() } : {}),
-      ...(typeof patch.defaultTargetBot === 'string' && patch.defaultTargetBot.trim()
-        ? { defaultTargetBot: patch.defaultTargetBot.trim() }
-        : {}),
-      ...(patch.allowGroupPrefixWithoutMention !== undefined
-        ? { allowGroupPrefixWithoutMention: patch.allowGroupPrefixWithoutMention }
-        : {}),
-      ...(patch.groupReplyMode !== undefined ? { groupReplyMode: patch.groupReplyMode } : {}),
-      ...(patch.ownerMode !== undefined ? { ownerMode: patch.ownerMode } : {}),
-      updatedAt: this.nowMs()
+    let prev: FeishuBotProfile | undefined
+    let updated: FeishuBotProfile | undefined
+    await this.store.updateBotsConfig((current) => {
+      const base = current ?? this.getBotsConfig()
+      const idx = base.bots.findIndex((b) => b.id === botId)
+      if (idx === -1) return null
+      prev = base.bots[idx]
+      updated = {
+        ...prev,
+        ...(typeof patch.name === 'string' && patch.name.trim() ? { name: patch.name.trim() } : {}),
+        ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+        ...(typeof patch.appId === 'string' ? { appId: patch.appId.trim() } : {}),
+        ...(typeof patch.domain === 'string' && patch.domain.trim() ? { domain: patch.domain.trim() } : {}),
+        ...(typeof patch.defaultTargetBot === 'string' && patch.defaultTargetBot.trim()
+          ? { defaultTargetBot: patch.defaultTargetBot.trim() }
+          : {}),
+        ...(patch.allowGroupPrefixWithoutMention !== undefined
+          ? { allowGroupPrefixWithoutMention: patch.allowGroupPrefixWithoutMention }
+          : {}),
+        ...(patch.allowGroupThreadWithoutMention !== undefined
+          ? { allowGroupThreadWithoutMention: patch.allowGroupThreadWithoutMention }
+          : {}),
+        ...(patch.groupReplyMode !== undefined ? { groupReplyMode: patch.groupReplyMode } : {}),
+        ...(patch.ownerMode !== undefined ? { ownerMode: patch.ownerMode } : {}),
+        updatedAt: this.nowMs()
+      }
+      const next = structuredClone(base)
+      next.bots[idx] = updated
+      return next
+    })
+    if (!prev || !updated) {
+      throw Object.assign(new Error(`Unknown Feishu bot: ${botId}`), { code: 'invalid_params' })
     }
-
-    const nextConfig = structuredClone(config)
-    nextConfig.bots[idx] = updated
-    await this.store.saveBotsConfig(nextConfig)
 
     if (botId === DEFAULT_FEISHU_BOT_ID) {
       await this.mirrorDefaultProfileToLegacySettings({
@@ -1742,15 +1947,18 @@ export class BridgeWorkerController {
           extraRoutes: [],
           exemptGroups: [],
           allowGroupPrefixWithoutMention: false,
+          allowGroupThreadWithoutMention: true,
           groupReplyMode: 'in-place',
           ownerMode,
           ownerPairing: {},
           createdAt: now,
           updatedAt: now
         }
-        const nextConfig = structuredClone(this.getBotsConfig())
-        nextConfig.bots.push(profile)
-        await this.store.saveBotsConfig(nextConfig)
+        await this.store.updateBotsConfig((current) => {
+          const next = structuredClone(current ?? this.getBotsConfig())
+          next.bots.push(profile)
+          return next
+        })
         this.ensureRuntime(botId)
         const snapshot = this.engine.getSnapshot()
         this.engine.emitSnapshot()
@@ -1839,55 +2047,31 @@ export class BridgeWorkerController {
         if (!cleanChatId) {
           throw Object.assign(new Error('群 chat_id 不能为空'), { code: 'invalid_params' })
         }
-        const config = this.getBotsConfig()
-        const idx = config.bots.findIndex((b) => b.id === targetId)
-        if (idx === -1) throw Object.assign(new Error(`Unknown Feishu bot: ${targetId}`), { code: 'invalid_params' })
-
-        const nextConfig = structuredClone(config)
-        const groups = [...nextConfig.bots[idx].exemptGroups]
-        const existingIdx = groups.findIndex((g) => g.chatId === cleanChatId)
-        const prev = existingIdx >= 0 ? groups[existingIdx] : undefined
-        const cleanName = name !== undefined ? name.trim() : prev?.name
-        const entry: ExemptGroupEntry = {
+        if (!this.findBotProfile(targetId)) {
+          throw Object.assign(new Error(`Unknown Feishu bot: ${targetId}`), { code: 'invalid_params' })
+        }
+        await this.mutateExemptGroupsInternal({
+          action: 'add',
+          botIds: [targetId],
           chatId: cleanChatId,
-          ...(cleanName ? { name: cleanName } : {}),
-          allowNonOwner: allowNonOwner !== undefined ? Boolean(allowNonOwner) : (prev?.allowNonOwner ?? false),
-          addedAt: prev?.addedAt ?? this.nowMs()
-        }
-        if (existingIdx >= 0) groups[existingIdx] = entry
-        else groups.push(entry)
-
-        nextConfig.bots[idx] = { ...nextConfig.bots[idx], exemptGroups: groups, updatedAt: this.nowMs() }
-        await this.store.saveBotsConfig(nextConfig)
-        if (targetId === DEFAULT_FEISHU_BOT_ID) {
-          await this.mirrorDefaultProfileToLegacySettings({
-            allowedChatIds: groups.map((g) => g.chatId).join(', ')
-          })
-        }
-        const snapshot = this.engine.getSnapshot()
-        this.engine.emitSnapshot()
-        return snapshot
+          name,
+          allowNonOwner
+        })
+        return this.engine.getSnapshot()
       }),
 
       this.orca.panels.handle('bridge.removeExemptGroup', async ({ botId, chatId }) => {
         const targetId = this.resolveTargetBotId(botId)
         const cleanChatId = chatId.trim()
-        const config = this.getBotsConfig()
-        const idx = config.bots.findIndex((b) => b.id === targetId)
-        if (idx === -1) throw Object.assign(new Error(`Unknown Feishu bot: ${targetId}`), { code: 'invalid_params' })
-
-        const nextConfig = structuredClone(config)
-        const groups = nextConfig.bots[idx].exemptGroups.filter((g) => g.chatId !== cleanChatId)
-        nextConfig.bots[idx] = { ...nextConfig.bots[idx], exemptGroups: groups, updatedAt: this.nowMs() }
-        await this.store.saveBotsConfig(nextConfig)
-        if (targetId === DEFAULT_FEISHU_BOT_ID) {
-          await this.mirrorDefaultProfileToLegacySettings({
-            allowedChatIds: groups.map((g) => g.chatId).join(', ')
-          })
+        if (!this.findBotProfile(targetId)) {
+          throw Object.assign(new Error(`Unknown Feishu bot: ${targetId}`), { code: 'invalid_params' })
         }
-        const snapshot = this.engine.getSnapshot()
-        this.engine.emitSnapshot()
-        return snapshot
+        await this.mutateExemptGroupsInternal({
+          action: 'remove',
+          botIds: [targetId],
+          chatId: cleanChatId
+        })
+        return this.engine.getSnapshot()
       }),
 
       this.orca.panels.handle('bridge.listLocalOrcaBots', async () => {

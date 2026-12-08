@@ -1,3 +1,5 @@
+import { readFile, realpath, stat } from 'node:fs/promises'
+import { basename, extname } from 'node:path'
 import { buildPrefillUrl } from './app-registration'
 import { buildMarkdownCard } from './cards'
 import { BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, type LarkBotInfo } from './types'
@@ -5,6 +7,33 @@ import { BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, type LarkBotInfo } from '.
 const SAFE_PATH_SEGMENT_RE = /^[A-Za-z0-9_.-]{1,128}$/
 const TOKEN_INVALID_CODES = new Set([99991663, 99991668, 99991664])
 const PERMISSION_DENIED_CODE = 99991672
+export const MAX_FEISHU_FILE_BYTES = 30 * 1024 * 1024
+export const VALID_FEISHU_FILE_TYPES = ['opus', 'mp4', 'pdf', 'doc', 'xls', 'ppt', 'stream'] as const
+export type FeishuUploadFileType = (typeof VALID_FEISHU_FILE_TYPES)[number]
+
+/** Maps a file name or path extension to Feishu `im/v1/files` `file_type`. */
+export function inferFeishuFileType(fileNameOrPath: string): FeishuUploadFileType {
+  const ext = extname(fileNameOrPath.trim()).toLowerCase()
+  switch (ext) {
+    case '.pdf':
+      return 'pdf'
+    case '.doc':
+    case '.docx':
+      return 'doc'
+    case '.xls':
+    case '.xlsx':
+      return 'xls'
+    case '.ppt':
+    case '.pptx':
+      return 'ppt'
+    case '.mp4':
+      return 'mp4'
+    case '.opus':
+      return 'opus'
+    default:
+      return 'stream'
+  }
+}
 
 export interface FeishuOpenApiClientOptions {
   botId?: string
@@ -147,6 +176,10 @@ export function parseFeishuApiError(
     const hintByCode: Record<number, string> = {
       99991663: 'tenant_access_token 无效或已过期，请检查 App ID / App Secret。',
       99991668: '应用凭证校验失败，请检查 App ID / App Secret 是否有效。',
+      40003:
+        '通讯录数据权限范围未覆盖目标部门（40003）。请在飞书开发者后台「权限管理 → 数据权限 / 通讯录权限范围」配置为「全部成员」或包含目标部门并发布版本。',
+      40004:
+        '无权访问目标部门通讯录数据（40004）。请在飞书开发者后台「权限管理 → 数据权限 / 通讯录权限范围」将范围设为「全部成员」或包含目标部门并发布版本。',
       230001: '飞书接口参数错误（230001），请检查接收方 ID 或消息格式。',
       232001: '机器人不在目标群聊中或无权操作该群（232001），请先将机器人拉入群聊。'
     }
@@ -468,6 +501,276 @@ export class FeishuOpenApiClient {
     const safeUserId = assertSafePathSegment(params.userId, 'user_id')
     const query = buildQuery({ user_id_type: params.userIdType })
     return this.request<Record<string, unknown>>('GET', `/open-apis/contact/v3/users/${safeUserId}${query}`)
+  }
+
+  /** `GET /open-apis/contact/v3/scopes` (tenant_access_token): lists app contact authorization scope. */
+  async listContactScopes(params: {
+    departmentIdType?: string
+    userIdType?: string
+    pageSize?: number
+    pageToken?: string
+  } = {}): Promise<{
+    department_ids: string[]
+    user_ids: string[]
+    group_ids: string[]
+    page_token?: string
+    has_more: boolean
+  }> {
+    const query = buildQuery({
+      department_id_type: params.departmentIdType,
+      user_id_type: params.userIdType,
+      page_size: params.pageSize,
+      page_token: params.pageToken
+    })
+    const data = await this.request<{
+      department_ids?: string[]
+      user_ids?: string[]
+      group_ids?: string[]
+      page_token?: string
+      has_more?: boolean
+    }>('GET', `/open-apis/contact/v3/scopes${query}`)
+    return {
+      department_ids: Array.isArray(data.department_ids) ? data.department_ids : [],
+      user_ids: Array.isArray(data.user_ids) ? data.user_ids : [],
+      group_ids: Array.isArray(data.group_ids) ? data.group_ids : [],
+      page_token: data.page_token,
+      has_more: Boolean(data.has_more)
+    }
+  }
+
+  /** `GET /open-apis/contact/v3/departments/:department_id/children` (tenant_access_token). */
+  async listDepartmentChildren(params: {
+    departmentId?: string
+    departmentIdType?: string
+    userIdType?: string
+    fetchChild?: boolean
+    pageSize?: number
+    pageToken?: string
+  } = {}): Promise<{
+    items: Array<Record<string, unknown>>
+    page_token?: string
+    has_more: boolean
+  }> {
+    const safeDeptId = assertSafePathSegment(params.departmentId?.trim() || '0', 'department_id')
+    const query = buildQuery({
+      department_id_type: params.departmentIdType ?? 'open_department_id',
+      user_id_type: params.userIdType,
+      fetch_child: params.fetchChild,
+      page_size: params.pageSize,
+      page_token: params.pageToken
+    })
+    const data = await this.request<{
+      items?: Array<Record<string, unknown>>
+      page_token?: string
+      has_more?: boolean
+    }>('GET', `/open-apis/contact/v3/departments/${safeDeptId}/children${query}`)
+    return {
+      items: Array.isArray(data.items) ? data.items : [],
+      page_token: data.page_token,
+      has_more: Boolean(data.has_more)
+    }
+  }
+
+  /** `GET /open-apis/contact/v3/users/find_by_department` (tenant_access_token). */
+  async findUsersByDepartment(params: {
+    departmentId: string
+    departmentIdType?: string
+    userIdType?: string
+    pageSize?: number
+    pageToken?: string
+  }): Promise<{
+    items: Array<Record<string, unknown>>
+    page_token?: string
+    has_more: boolean
+  }> {
+    const cleanDept = params.departmentId.trim()
+    if (!cleanDept) {
+      throw Object.assign(new Error('Invalid department_id: cannot be empty'), { code: 'invalid_params' })
+    }
+    const query = buildQuery({
+      department_id: cleanDept,
+      department_id_type: params.departmentIdType ?? 'open_department_id',
+      user_id_type: params.userIdType ?? 'open_id',
+      page_size: params.pageSize,
+      page_token: params.pageToken
+    })
+    const data = await this.request<{
+      items?: Array<Record<string, unknown>>
+      page_token?: string
+      has_more?: boolean
+    }>('GET', `/open-apis/contact/v3/users/find_by_department${query}`)
+    return {
+      items: Array.isArray(data.items) ? data.items : [],
+      page_token: data.page_token,
+      has_more: Boolean(data.has_more)
+    }
+  }
+
+  /**
+   * Uploads a local file to Feishu via `POST /open-apis/im/v1/files` (`multipart/form-data`,
+   * `tenant_access_token`, requires `im:resource`). Validates local file existence, regular file
+   * type, non-empty size, and Feishu's 30 MB limit before issuing any network request.
+   */
+  async uploadFile(
+    params: {
+      filePath: string
+      fileName?: string
+      fileType?: string
+      duration?: number
+    },
+    signal?: AbortSignal
+  ): Promise<{
+    file_key: string
+    file_name: string
+    file_type: FeishuUploadFileType
+    file_size: number
+  }> {
+    const rawPath = params.filePath?.trim()
+    if (!rawPath) {
+      throw Object.assign(new Error('Missing required string field: file_path'), { code: 'invalid_params' })
+    }
+
+    let resolvedPath: string
+    let info: Awaited<ReturnType<typeof stat>>
+    try {
+      resolvedPath = await realpath(rawPath)
+      info = await stat(resolvedPath)
+    } catch (err) {
+      const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : ''
+      if (code === 'ENOENT') {
+        throw Object.assign(new Error(`Local file does not exist: ${rawPath}`), { code: 'invalid_params' })
+      }
+      if (code === 'EACCES' || code === 'EPERM') {
+        throw Object.assign(new Error(`Local file is not readable: ${rawPath}`), { code: 'invalid_params' })
+      }
+      throw Object.assign(
+        new Error(`Cannot access local file "${rawPath}": ${err instanceof Error ? err.message : String(err)}`),
+        { code: 'invalid_params' }
+      )
+    }
+
+    if (!info.isFile()) {
+      throw Object.assign(
+        new Error(`Path is not a regular file (directories and special files cannot be uploaded): ${rawPath}`),
+        { code: 'invalid_params' }
+      )
+    }
+    if (info.size <= 0) {
+      throw Object.assign(new Error(`Local file is empty (0 bytes) and cannot be uploaded to Feishu: ${rawPath}`), {
+        code: 'invalid_params'
+      })
+    }
+    if (info.size > MAX_FEISHU_FILE_BYTES) {
+      throw Object.assign(
+        new Error(
+          `Local file exceeds Feishu 30 MB limit (${MAX_FEISHU_FILE_BYTES} bytes); actual size is ${info.size} bytes: ${rawPath}`
+        ),
+        { code: 'invalid_params' }
+      )
+    }
+
+    const resolvedName = params.fileName?.trim() || basename(resolvedPath)
+    if (!resolvedName) {
+      throw Object.assign(new Error('Unable to determine file_name for upload'), { code: 'invalid_params' })
+    }
+
+    let resolvedType: FeishuUploadFileType
+    if (params.fileType !== undefined && params.fileType.trim() !== '') {
+      const normalized = params.fileType.trim().toLowerCase()
+      if (!(VALID_FEISHU_FILE_TYPES as readonly string[]).includes(normalized)) {
+        throw Object.assign(
+          new Error(`Invalid file_type "${params.fileType}". Allowed: ${VALID_FEISHU_FILE_TYPES.join(', ')}`),
+          { code: 'invalid_params' }
+        )
+      }
+      resolvedType = normalized as FeishuUploadFileType
+    } else {
+      resolvedType = inferFeishuFileType(resolvedName || resolvedPath)
+    }
+
+    let bytes: Uint8Array
+    try {
+      bytes = await readFile(resolvedPath)
+    } catch (err) {
+      throw Object.assign(
+        new Error(`Failed to read local file "${rawPath}": ${err instanceof Error ? err.message : String(err)}`),
+        { code: 'invalid_params' }
+      )
+    }
+    if (bytes.byteLength <= 0) {
+      throw Object.assign(new Error(`Local file is empty (0 bytes) and cannot be uploaded to Feishu: ${rawPath}`), {
+        code: 'invalid_params'
+      })
+    }
+    if (bytes.byteLength > MAX_FEISHU_FILE_BYTES) {
+      throw Object.assign(
+        new Error(
+          `Local file exceeds Feishu 30 MB limit (${MAX_FEISHU_FILE_BYTES} bytes); actual size is ${bytes.byteLength} bytes: ${rawPath}`
+        ),
+        { code: 'invalid_params' }
+      )
+    }
+
+    const form = new FormData()
+    form.append('file_type', resolvedType)
+    form.append('file_name', resolvedName)
+    if (typeof params.duration === 'number' && Number.isFinite(params.duration) && params.duration >= 0) {
+      form.append('duration', String(Math.round(params.duration)))
+    }
+    form.append('file', new Blob([new Uint8Array(bytes)]), resolvedName)
+
+    const deadline = withDeadline(signal, Math.max(FEISHU_HTTP_TIMEOUT_MS, 60_000))
+    deadline.throwIfAborted()
+    const token = await this.getTenantAccessToken(deadline)
+    deadline.throwIfAborted()
+
+    const path = '/open-apis/im/v1/files'
+    const res = await this.fetchImpl(`${this.domain}${path}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`
+      },
+      body: form,
+      signal: deadline
+    })
+
+    const body = (await res.json()) as FeishuApiEnvelope<{ file_key?: string }> & { file_key?: string }
+    if (!res.ok || typeof body?.code !== 'number' || body.code !== 0) {
+      if (typeof body?.code === 'number' && TOKEN_INVALID_CODES.has(body.code)) {
+        this.invalidateToken()
+      }
+      const violations = (body?.error?.permission_violations ?? [])
+        .map((v) => v.subject ?? '')
+        .filter((s) => s.length > 0)
+      const helps = (body?.error?.helps ?? [])
+        .map((h) => h.url ?? '')
+        .filter((u) => u.length > 0)
+      throw new FeishuOpenApiError({
+        message: `Feishu API POST ${path} failed (HTTP ${res.status}, code=${body?.code}): ${body?.msg ?? 'unknown'}`,
+        httpStatus: res.status,
+        feishuCode: body?.code,
+        feishuMsg: body?.msg,
+        permissionViolations: violations,
+        helpUrls: helps
+      })
+    }
+
+    const fileKey = body.data?.file_key ?? body.file_key
+    if (typeof fileKey !== 'string' || !fileKey.trim()) {
+      throw new FeishuOpenApiError({
+        message: 'Feishu file upload succeeded but returned no file_key',
+        httpStatus: res.status,
+        feishuCode: body.code,
+        feishuMsg: body.msg
+      })
+    }
+
+    return {
+      file_key: fileKey.trim(),
+      file_name: resolvedName,
+      file_type: resolvedType,
+      file_size: bytes.byteLength
+    }
   }
 
   logDebug(msg: string): void {
