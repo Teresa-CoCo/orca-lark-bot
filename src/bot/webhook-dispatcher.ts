@@ -7,11 +7,13 @@ import type { FeishuChatType } from '../types'
  */
 export interface BotDispatchPayload {
   request_id: string
+  feishu_bot_id?: string
   conversation_key: string
   chat_type: FeishuChatType
   message_id: string
   thread_id?: string
   sender_name: string
+  sender_role?: 'owner' | 'member'
   target_bot: string
   text: string
   received_at: string
