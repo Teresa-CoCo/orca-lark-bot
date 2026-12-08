@@ -316,11 +316,13 @@ export class CliOrcaSessionClient implements OrcaSessionClient {
     const { parsed } = await this.runJson(['webhooks', 'list', '--bot', targetBot, '--json'])
     if (!parsed || parsed.ok !== true) return []
     const result = isObject(parsed.result) ? parsed.result : parsed
-    const hooksRaw = Array.isArray(result.webhooks)
-      ? result.webhooks
-      : Array.isArray(parsed.result)
-        ? parsed.result
-        : []
+    const hooksRaw = Array.isArray(result.hooks)
+      ? result.hooks
+      : Array.isArray(result.webhooks)
+        ? result.webhooks
+        : Array.isArray(parsed.result)
+          ? parsed.result
+          : []
     const ids = new Set<string>()
     for (const hook of hooksRaw) {
       if (!isObject(hook)) continue

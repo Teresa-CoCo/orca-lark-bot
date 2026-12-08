@@ -349,6 +349,36 @@ test('CliOrcaSessionClient checks unmounted sessions via bot chats open (no --fo
     cliCommand: '/fake/orca',
     runCommand: async (_bin, args): Promise<CliCommandResult> => {
       calls.push([...args])
+      if (args[0] === 'webhooks' && args[1] === 'list') {
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            result: { hooks: [{ hookId: 'wh_1', automationId: 'auto_1' }] }
+          }),
+          stderr: ''
+        }
+      }
+      if (args[0] === 'automations' && args[1] === 'runs') {
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              runs: [
+                {
+                  id: 'run_1',
+                  chatSessionId: '97561cec-0000-4000-8000-000000000001',
+                  event: { subject: 'req_hook_test', text: 'body.request_id: "req_hook_test"' }
+                }
+              ]
+            }
+          }),
+          stderr: ''
+        }
+      }
       if (args[0] === 'agent' && args[1] === 'show') {
         return { ok: true, code: 0, stdout: JSON.stringify({ ok: true, result: { places: [] } }), stderr: '' }
       }
@@ -367,11 +397,17 @@ test('CliOrcaSessionClient checks unmounted sessions via bot chats open (no --fo
     }
   })
 
+  const resolvedChatId = await client.resolveChatIdFromWebhookRun({
+    targetBot: 'Tim',
+    requestId: 'req_hook_test'
+  })
+  assert.equal(resolvedChatId, '97561cec-0000-4000-8000-000000000001')
+
   const check = await client.checkOrReopenChat({ targetBot: 'Tim', chatSessionId: '97561cec-0000-4000-8000-000000000001' })
   assert.equal(check.status, 'ready')
-  assert.equal(calls.length, 2)
-  assert.deepEqual(calls[1], ['bot', 'chats', 'open', '97561cec-0000-4000-8000-000000000001', '--bot', 'Tim', '--json'])
-  assert.equal(calls[1].includes('--focus'), false, 'reopen must stay in background without --focus')
+  assert.equal(calls.length, 4)
+  assert.deepEqual(calls[3], ['bot', 'chats', 'open', '97561cec-0000-4000-8000-000000000001', '--bot', 'Tim', '--json'])
+  assert.equal(calls[3].includes('--focus'), false, 'reopen must stay in background without --focus')
 
   const send: OrcaSendToChatResult = await client.sendToChat({
     chatSessionId: '97561cec-0000-4000-8000-000000000001',
