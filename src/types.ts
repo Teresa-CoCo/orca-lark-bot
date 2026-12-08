@@ -47,6 +47,88 @@ export function isGroupReplyMode(value: unknown): value is GroupReplyMode {
   return value === 'in-place' || value === 'owner-dm'
 }
 
+export const DEFAULT_FEISHU_BOT_ID = 'default'
+export const MAX_BINDING_ANCHOR_KEYS = 16
+
+export type OwnerMode = 'isolated' | 'shared'
+
+export function isOwnerMode(value: unknown): value is OwnerMode {
+  return value === 'isolated' || value === 'shared'
+}
+
+export interface ExemptGroupEntry {
+  chatId: string
+  /** Auto-fetched group name or user-provided note. */
+  name?: string
+  /** Default false (only paired Owner may @bot); opt-in to allow other group members to @bot. */
+  allowNonOwner?: boolean
+  addedAt: number
+}
+
+export interface FeishuBotRouteMeta {
+  /** Stable key matching secrets:own `feishu.bot.<botId>.webhook.route.<id>`. */
+  id: string
+  /** Target Orca Bot name, e.g. Coder. */
+  name: string
+  /** Masked preview only (e.g. `https://hooks.orca.sh/…`); never stores plaintext URL. */
+  webhookPreview?: string
+}
+
+export interface SharedOwnerState {
+  ownerUnionId?: string
+  pairedAt?: number
+  sourceBotId?: string
+}
+
+export interface BridgeGlobalConfig {
+  /** Default true: reuse Orca Bot chat sessions across Feishu thread replies. */
+  sessionReuseEnabled: boolean
+}
+
+export interface FeishuBotProfile {
+  id: string
+  name: string
+  enabled: boolean
+  appId: string
+  domain: string
+  defaultTargetBot: string
+  defaultWebhookPreview?: string
+  extraRoutes: FeishuBotRouteMeta[]
+  exemptGroups: ExemptGroupEntry[]
+  allowGroupPrefixWithoutMention: boolean
+  groupReplyMode: GroupReplyMode
+  ownerMode: OwnerMode
+  ownerPairing: OwnerPairingState
+  createdAt: number
+  updatedAt: number
+}
+
+export interface BridgeBotsConfigV2 {
+  version: 2
+  bots: FeishuBotProfile[]
+  sharedOwner?: SharedOwnerState
+  global?: BridgeGlobalConfig
+}
+
+export interface FeishuChatSummary {
+  chatId: string
+  name: string
+  description?: string
+  avatar?: string
+  ownerId?: string
+}
+
+export type FetchFeishuChatsResult =
+  | { ok: true; chats: FeishuChatSummary[]; hasMore?: boolean }
+  | {
+      ok: false
+      code: 'permission_denied' | 'unconfigured' | 'bot_not_found' | 'api_error'
+      feishuCode?: number
+      missingScopes?: string[]
+      applyUrl?: string
+      message: string
+    }
+
 export type ConnectionState =
   | 'unconfigured'
   | 'offline'
@@ -91,6 +173,8 @@ export interface ProgressEntry {
 
 export interface BridgeRequestRecord {
   requestId: string
+  /** Owning Feishu bot instance id; absent on legacy records (treated as `'default'`). */
+  feishuBotId?: string
   /** Absent on records persisted before proactive notify existed; treated as `request`. */
   kind?: BridgeRecordKind
   messageId: string
@@ -102,6 +186,8 @@ export interface BridgeRequestRecord {
   conversationKey: string
   senderOpenId: string
   senderName?: string
+  /** `'owner'` (default) or `'member'` (exempt group with `allowNonOwner: true`). */
+  senderRole?: 'owner' | 'member'
   rawText: string
   promptText: string
   targetBot: string
@@ -113,6 +199,10 @@ export interface BridgeRequestRecord {
   reactionId?: string
   /** Present when a group request is answered privately in the Owner DM (`groupReplyMode: owner-dm`). */
   ownerDm?: { chatId?: string; openId: string }
+  /** Orca Bot chat session UUID bound to this request when session reuse is active. */
+  orcaChatId?: string
+  /** True when this request was delivered into an existing Orca Bot chat session via `orca agent send`. */
+  sessionReused?: boolean
   progressHistory: ProgressEntry[]
   finalAnswer?: string
   errorMessage?: string
@@ -130,6 +220,8 @@ export interface BridgeRequestRecord {
 
 export interface ConversationBinding {
   conversationKey: string
+  /** Owning Feishu bot instance id; absent on legacy records (treated as `'default'`). */
+  feishuBotId?: string
   tenantAppScope: string
   chatId: string
   chatType: FeishuChatType
@@ -137,6 +229,15 @@ export interface ConversationBinding {
   targetBot: string
   lastRequestId: string
   lastMessageId: string
+  /** Bound Orca Bot chat session UUID for cross-turn thread reuse. */
+  orcaChatId?: string
+  orcaChatBoundAt?: number
+  /** Root message id (`om_...`) of the Feishu thread/topic. */
+  rootMessageId?: string
+  /** Feishu thread id (`omt_...`) once created. */
+  threadId?: string
+  /** Bounded list (<= 16) of topic anchors (`thread:...`, `root:...`, `msg:...`). */
+  anchorKeys?: string[]
   createdAt: number
   updatedAt: number
 }
@@ -151,6 +252,8 @@ export interface PendingPairingCode {
 
 export interface OwnerPairingState {
   ownerOpenId?: string
+  /** Cross-app user identity in the same Feishu tenant (`sender.sender_id.union_id`), used for shared ownerMode. */
+  ownerUnionId?: string
   ownerDmChatId?: string
   pairedAt?: number
   pendingCode?: PendingPairingCode
@@ -224,6 +327,8 @@ export interface ConnectionSnapshot {
 
 export interface RequestSummary {
   requestId: string
+  feishuBotId?: string
+  feishuBotName?: string
   kind: BridgeRecordKind
   messageId: string
   chatId: string
@@ -232,9 +337,11 @@ export interface RequestSummary {
   conversationKey: string
   targetBot: string
   senderName?: string
+  senderRole?: 'owner' | 'member'
   status: BridgeRequestStatus
   outcome?: BridgeRequestOutcome
   repliedToOwnerDm?: boolean
+  sessionReused?: boolean
   promptSummary: string
   answerPreview?: string
   errorMessage?: string
@@ -242,6 +349,27 @@ export interface RequestSummary {
   deliveredLate?: boolean
   createdAt: number
   updatedAt: number
+}
+
+export interface FeishuBotRuntimeSnapshot {
+  id: string
+  name: string
+  enabled: boolean
+  appId: string
+  domain: string
+  hasAppSecret: boolean
+  defaultTargetBot: string
+  webhookConfigured: boolean
+  webhookUrlPreview: string
+  routes: BotRouteSummary[]
+  extraRoutes: FeishuBotRouteMeta[]
+  exemptGroups: ExemptGroupEntry[]
+  allowGroupPrefixWithoutMention: boolean
+  groupReplyMode: GroupReplyMode
+  ownerMode: OwnerMode
+  ownerPairing: OwnerPairingState
+  connection: ConnectionSnapshot
+  registration: AppRegistrationSnapshot
 }
 
 export interface BridgeStats {
@@ -273,4 +401,10 @@ export interface BridgeSnapshot {
   stats: BridgeStats
   registration: AppRegistrationSnapshot
   setup: SetupSnapshot
+  /** Multi-bot v2 runtime snapshots (all secrets omitted, Feishu IDs masked). */
+  bots?: FeishuBotRuntimeSnapshot[]
+  /** Masked shared owner state (when any bot has paired with a union_id). */
+  sharedOwner?: SharedOwnerState
+  /** Global toggle for Feishu thread <-> Orca Bot chat session reuse. */
+  sessionReuseEnabled?: boolean
 }

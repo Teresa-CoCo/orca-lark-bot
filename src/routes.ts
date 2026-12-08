@@ -14,7 +14,7 @@ export function maskWebhookUrl(raw: string): string {
   }
 }
 
-function parseExtraRoutePairs(raw: string): Array<{ name: string; webhookUrl: string }> {
+export function parseExtraRoutePairs(raw: string): Array<{ name: string; webhookUrl: string }> {
   const trimmed = raw.trim()
   if (!trimmed) return []
 

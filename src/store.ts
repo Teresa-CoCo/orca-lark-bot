@@ -7,10 +7,14 @@ import {
 } from './bounded-storage'
 import { CARD_TEXT_LIMITS } from './lark/cards'
 import { truncateRunes } from './lark/message-content'
-import type {
-  BridgeRequestRecord,
-  ConversationBinding,
-  OwnerPairingState
+import {
+  DEFAULT_FEISHU_BOT_ID,
+  MAX_BINDING_ANCHOR_KEYS,
+  type BridgeBotsConfigV2,
+  type BridgeRequestRecord,
+  type ConversationBinding,
+  type OwnerPairingState,
+  type SharedOwnerState
 } from './types'
 
 export type { KeyValueStorage } from './bounded-storage'
@@ -21,7 +25,9 @@ export const STORAGE_KEYS = {
   requests: 'bridge:requests:v1',
   owner: 'bridge:owner:v1',
   /** Setup wizard facts that survive restarts (MCP bridge last seen). */
-  setup: 'bridge:setup:v1'
+  setup: 'bridge:setup:v1',
+  /** Multi-bot v2 profiles, shared owner metadata, and global flags (zero secrets). */
+  botsV2: 'bridge:bots:v2'
 } as const
 
 const MAX_DEDUPE_ENTRIES = 1000
@@ -74,6 +80,37 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
   }
 }
 
+/** Caps and deduplicates topic anchors, keeping the most recently added entries. */
+export function normalizeAnchorKeys(keys: readonly string[] | undefined): string[] | undefined {
+  if (!keys || keys.length === 0) return undefined
+  const deduped: string[] = []
+  for (const raw of keys) {
+    const key = raw.trim()
+    if (!key) continue
+    const idx = deduped.indexOf(key)
+    if (idx !== -1) deduped.splice(idx, 1)
+    deduped.push(key)
+  }
+  if (deduped.length === 0) return undefined
+  return deduped.slice(-MAX_BINDING_ANCHOR_KEYS)
+}
+
+function normalizeBinding(binding: ConversationBinding): ConversationBinding {
+  const anchors = normalizeAnchorKeys(binding.anchorKeys)
+  const copy = { ...binding }
+  if (anchors) {
+    copy.anchorKeys = anchors
+  } else {
+    delete copy.anchorKeys
+  }
+  return copy
+}
+
+function dedupeStorageKey(messageId: string, feishuBotId?: string): string {
+  const botId = feishuBotId && feishuBotId.trim() ? feishuBotId.trim() : DEFAULT_FEISHU_BOT_ID
+  return botId === DEFAULT_FEISHU_BOT_ID ? messageId : `${botId}:${messageId}`
+}
+
 /**
  * Persistent state store backed by Orca plugin storage (`storage:own`).
  * Serializes mutations via an internal promise queue so concurrent Feishu events
@@ -87,6 +124,8 @@ export class BridgeStore {
   private bindingsMap = new Map<string, ConversationBinding>()
   private requestsMap = new Map<string, BridgeRequestRecord>()
   private ownerState: OwnerPairingState = {}
+  private botsConfig: BridgeBotsConfigV2 | null = null
+  private sharedOwnerState: SharedOwnerState = {}
   private writeChain: Promise<unknown> = Promise.resolve()
 
   constructor(private readonly storage: KeyValueStorage) {
@@ -112,11 +151,12 @@ export class BridgeStore {
   }
 
   private async loadState(): Promise<void> {
-    const [rawDedupe, rawBindings, rawRequests, rawOwner] = await Promise.all([
+    const [rawDedupe, rawBindings, rawRequests, rawOwner, rawBotsV2] = await Promise.all([
       this.storage.get(STORAGE_KEYS.dedupe),
       this.bindings.load(),
       this.requests.load(),
-      this.storage.get(STORAGE_KEYS.owner)
+      this.storage.get(STORAGE_KEYS.owner),
+      this.storage.get(STORAGE_KEYS.botsV2)
     ])
 
     this.dedupeMap.clear()
@@ -131,7 +171,7 @@ export class BridgeStore {
     this.bindingsMap.clear()
     for (const item of rawBindings) {
       if (isObject(item) && typeof item.conversationKey === 'string') {
-        this.bindingsMap.set(item.conversationKey, item as unknown as ConversationBinding)
+        this.bindingsMap.set(item.conversationKey, normalizeBinding(item as unknown as ConversationBinding))
       }
     }
 
@@ -147,6 +187,16 @@ export class BridgeStore {
     } else {
       this.ownerState = {}
     }
+
+    if (isObject(rawBotsV2) && rawBotsV2.version === 2 && Array.isArray(rawBotsV2.bots)) {
+      this.botsConfig = structuredClone(rawBotsV2) as unknown as BridgeBotsConfigV2
+      this.sharedOwnerState = isObject(rawBotsV2.sharedOwner)
+        ? (structuredClone(rawBotsV2.sharedOwner) as unknown as SharedOwnerState)
+        : {}
+    } else {
+      this.botsConfig = null
+      this.sharedOwnerState = {}
+    }
   }
 
   /**
@@ -154,15 +204,16 @@ export class BridgeStore {
    * The claim is written durably before it is published in memory, so a failed write leaves the
    * id unclaimed and a Feishu redelivery is still processed.
    */
-  async claimMessageId(messageId: string, now: number): Promise<boolean> {
+  async claimMessageId(messageId: string, now: number, feishuBotId?: string): Promise<boolean> {
     return this.enqueue(async () => {
       await this.load()
-      if (this.dedupeMap.has(messageId)) {
+      if (this.hasMessageId(messageId, feishuBotId)) {
         return false
       }
+      const key = dedupeStorageKey(messageId, feishuBotId)
       const next = new Map(this.dedupeMap)
-      next.set(messageId, now)
-      await this.commitDedupe(next, messageId)
+      next.set(key, now)
+      await this.commitDedupe(next, key)
       return true
     })
   }
@@ -171,12 +222,16 @@ export class BridgeStore {
    * Rolls back a claim whose follow-up acceptance write failed, so the redelivered event is
    * processed instead of being dropped as a duplicate.
    */
-  async releaseMessageId(messageId: string): Promise<void> {
+  async releaseMessageId(messageId: string, feishuBotId?: string): Promise<void> {
     return this.enqueue(async () => {
       await this.load()
-      if (!this.dedupeMap.has(messageId)) return
+      const botId = feishuBotId && feishuBotId.trim() ? feishuBotId.trim() : DEFAULT_FEISHU_BOT_ID
+      const key = dedupeStorageKey(messageId, botId)
+      const altKey = botId === DEFAULT_FEISHU_BOT_ID ? `${DEFAULT_FEISHU_BOT_ID}:${messageId}` : null
+      if (!this.dedupeMap.has(key) && !(altKey && this.dedupeMap.has(altKey))) return
       const next = new Map(this.dedupeMap)
-      next.delete(messageId)
+      next.delete(key)
+      if (altKey) next.delete(altKey)
       await this.commitDedupe(next)
     })
   }
@@ -189,23 +244,112 @@ export class BridgeStore {
     this.dedupeMap = new Map(kept.map(({ messageId, seenAt }) => [messageId, seenAt]))
   }
 
-  hasMessageId(messageId: string): boolean {
-    return this.dedupeMap.has(messageId)
+  hasMessageId(messageId: string, feishuBotId?: string): boolean {
+    const botId = feishuBotId && feishuBotId.trim() ? feishuBotId.trim() : DEFAULT_FEISHU_BOT_ID
+    if (botId === DEFAULT_FEISHU_BOT_ID) {
+      return this.dedupeMap.has(messageId) || this.dedupeMap.has(`${DEFAULT_FEISHU_BOT_ID}:${messageId}`)
+    }
+    return this.dedupeMap.has(`${botId}:${messageId}`)
   }
 
   dedupeCount(): number {
     return this.dedupeMap.size
   }
 
-  getOwnerState(): OwnerPairingState {
-    return structuredClone(this.ownerState)
+  getBotsConfig(): BridgeBotsConfigV2 | null {
+    return this.botsConfig ? structuredClone(this.botsConfig) : null
   }
 
-  async saveOwnerState(nextState: OwnerPairingState): Promise<OwnerPairingState> {
+  async saveBotsConfig(config: BridgeBotsConfigV2): Promise<BridgeBotsConfigV2> {
     return this.enqueue(async () => {
       await this.load()
-      // Durable first: a failed write keeps memory on the previous (still persisted) owner state.
+      const next = structuredClone(config)
+      await writeBoundedValue(this.storage, STORAGE_KEYS.botsV2, next)
+      this.botsConfig = next
+      if (next.sharedOwner) {
+        this.sharedOwnerState = structuredClone(next.sharedOwner)
+      }
+      const defaultBot = next.bots.find((b) => b.id === DEFAULT_FEISHU_BOT_ID)
+      if (defaultBot) {
+        this.ownerState = structuredClone(defaultBot.ownerPairing)
+        await writeBoundedValue(this.storage, STORAGE_KEYS.owner, this.ownerState).catch(() => undefined)
+      }
+      return structuredClone(next)
+    })
+  }
+
+  getSharedOwner(): SharedOwnerState {
+    if (this.botsConfig?.sharedOwner) {
+      return structuredClone(this.botsConfig.sharedOwner)
+    }
+    return structuredClone(this.sharedOwnerState)
+  }
+
+  async saveSharedOwner(nextShared: SharedOwnerState): Promise<SharedOwnerState> {
+    return this.enqueue(async () => {
+      await this.load()
+      const cloned = structuredClone(nextShared)
+      if (this.botsConfig) {
+        const nextConfig: BridgeBotsConfigV2 = {
+          ...structuredClone(this.botsConfig),
+          sharedOwner: cloned.ownerUnionId ? cloned : undefined
+        }
+        await writeBoundedValue(this.storage, STORAGE_KEYS.botsV2, nextConfig)
+        this.botsConfig = nextConfig
+      }
+      this.sharedOwnerState = cloned
+      return structuredClone(cloned)
+    })
+  }
+
+  getOwnerState(feishuBotId?: string): OwnerPairingState {
+    const botId = feishuBotId && feishuBotId.trim() ? feishuBotId.trim() : DEFAULT_FEISHU_BOT_ID
+    if (this.botsConfig) {
+      const bot = this.botsConfig.bots.find((b) => b.id === botId)
+      if (bot) return structuredClone(bot.ownerPairing)
+    }
+    if (botId === DEFAULT_FEISHU_BOT_ID) {
+      return structuredClone(this.ownerState)
+    }
+    return {}
+  }
+
+  async saveOwnerState(nextState: OwnerPairingState, feishuBotId?: string): Promise<OwnerPairingState> {
+    return this.enqueue(async () => {
+      await this.load()
+      const botId = feishuBotId && feishuBotId.trim() ? feishuBotId.trim() : DEFAULT_FEISHU_BOT_ID
       const next = structuredClone(nextState)
+      if (this.botsConfig) {
+        const idx = this.botsConfig.bots.findIndex((b) => b.id === botId)
+        if (idx !== -1) {
+          const nextConfig = structuredClone(this.botsConfig)
+          nextConfig.bots[idx] = {
+            ...nextConfig.bots[idx],
+            ownerPairing: next,
+            updatedAt: Math.max(nextConfig.bots[idx].updatedAt, next.pairedAt ?? 0)
+          }
+          // If this bot just paired with a union_id and sharedOwner has none yet, record it.
+          if (next.ownerUnionId && !nextConfig.sharedOwner?.ownerUnionId) {
+            nextConfig.sharedOwner = {
+              ownerUnionId: next.ownerUnionId,
+              pairedAt: next.pairedAt,
+              sourceBotId: botId
+            }
+          }
+          await writeBoundedValue(this.storage, STORAGE_KEYS.botsV2, nextConfig)
+          this.botsConfig = nextConfig
+          if (nextConfig.sharedOwner) {
+            this.sharedOwnerState = structuredClone(nextConfig.sharedOwner)
+          }
+          if (botId === DEFAULT_FEISHU_BOT_ID) {
+            // Mirror default bot's owner state to legacy bridge:owner:v1 for downgrade safety.
+            await writeBoundedValue(this.storage, STORAGE_KEYS.owner, next)
+            this.ownerState = next
+          }
+          return structuredClone(next)
+        }
+      }
+      // Legacy v1 path (or standalone BridgeStore tests without botsV2).
       await writeBoundedValue(this.storage, STORAGE_KEYS.owner, next)
       this.ownerState = next
       return structuredClone(next)
@@ -217,6 +361,50 @@ export class BridgeStore {
     return existing ? structuredClone(existing) : undefined
   }
 
+  /**
+   * Finds an existing ConversationBinding in the same Feishu bot and chat matching any anchor
+   * in priority order (`thread:...` -> `root:...` -> `msg:...`).
+   */
+  findBindingByAnchors(params: {
+    feishuBotId?: string
+    chatId: string
+    anchors: readonly string[]
+    targetBot?: string
+  }): ConversationBinding | undefined {
+    const botId = params.feishuBotId && params.feishuBotId.trim() ? params.feishuBotId.trim() : DEFAULT_FEISHU_BOT_ID
+    const targetLower = params.targetBot?.trim().toLowerCase()
+    const candidates = Array.from(this.bindingsMap.values())
+      .filter((b) => {
+        if ((b.feishuBotId ?? DEFAULT_FEISHU_BOT_ID) !== botId) return false
+        if (b.chatId !== params.chatId) return false
+        if (targetLower && b.targetBot.toLowerCase() !== targetLower) return false
+        return true
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+
+    for (const anchor of params.anchors) {
+      const clean = anchor.trim()
+      if (!clean) continue
+      for (const b of candidates) {
+        if (b.threadOrRootId === clean) return structuredClone(b)
+        if (b.anchorKeys?.includes(clean)) return structuredClone(b)
+        if (clean.startsWith('thread:') && b.threadId && `thread:${b.threadId}` === clean) {
+          return structuredClone(b)
+        }
+        if (clean.startsWith('root:') && b.rootMessageId && `root:${b.rootMessageId}` === clean) {
+          return structuredClone(b)
+        }
+        if (clean.startsWith('msg:')) {
+          const id = clean.slice(4)
+          if (b.lastMessageId === id || b.rootMessageId === id) {
+            return structuredClone(b)
+          }
+        }
+      }
+    }
+    return undefined
+  }
+
   listBindings(): ConversationBinding[] {
     return Array.from(this.bindingsMap.values())
       .sort((a, b) => b.updatedAt - a.updatedAt)
@@ -226,8 +414,23 @@ export class BridgeStore {
   async upsertBinding(binding: ConversationBinding): Promise<ConversationBinding> {
     return this.enqueue(async () => {
       await this.load()
-      await this.commitBinding(structuredClone(binding))
-      return structuredClone(binding)
+      const normalized = normalizeBinding(structuredClone(binding))
+      await this.commitBinding(normalized)
+      return structuredClone(normalized)
+    })
+  }
+
+  async updateBinding(
+    conversationKey: string,
+    updater: (current: ConversationBinding) => ConversationBinding
+  ): Promise<ConversationBinding | null> {
+    return this.enqueue(async () => {
+      await this.load()
+      const current = this.bindingsMap.get(conversationKey)
+      if (!current) return null
+      const updated = normalizeBinding(updater(structuredClone(current)))
+      await this.commitBinding(updated)
+      return structuredClone(updated)
     })
   }
 
@@ -265,9 +468,12 @@ export class BridgeStore {
   }
 
   /** Whether an accepted request record exists for this Feishu `message_id` (durable acceptance). */
-  hasRequestForMessage(messageId: string): boolean {
+  hasRequestForMessage(messageId: string, feishuBotId?: string): boolean {
+    const botId = feishuBotId && feishuBotId.trim() ? feishuBotId.trim() : DEFAULT_FEISHU_BOT_ID
     for (const rec of this.requestsMap.values()) {
-      if (rec.messageId === messageId) return true
+      if (rec.messageId === messageId && (rec.feishuBotId ?? DEFAULT_FEISHU_BOT_ID) === botId) {
+        return true
+      }
     }
     return false
   }

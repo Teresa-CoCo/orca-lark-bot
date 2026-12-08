@@ -258,3 +258,42 @@ test('binding LRU preserves active and recent routes when the retained mappings 
   assert.equal(restored.getBinding(DM.conversationKey), undefined)
   assertBudget(h.writes)
 })
+
+test('multi-bot v2 config and bounded anchorKeys stay within the KV budget on every write', async () => {
+  const h = harness()
+  const bots = Array.from({ length: 10 }, (_, i) => ({
+    id: i === 0 ? 'default' : `fb_bot_${i}`,
+    name: `飞书机器人 ${i}`,
+    enabled: true,
+    appId: `cli_app_${i}`,
+    domain: 'https://open.feishu.cn',
+    defaultTargetBot: `Bot${i}`,
+    defaultWebhookPreview: 'https://hooks.example.test/…',
+    extraRoutes: Array.from({ length: 5 }, (_, r) => ({
+      id: `rt_${i}_${r}`,
+      name: `Route${r}`,
+      webhookPreview: 'https://hooks.example.test/…'
+    })),
+    exemptGroups: Array.from({ length: 10 }, (_, g) => ({
+      chatId: `oc_grp_${i}_${g}`,
+      name: `测试群 ${g}`,
+      allowNonOwner: g % 2 === 0,
+      addedAt: NOW + g
+    })),
+    allowGroupPrefixWithoutMention: false,
+    groupReplyMode: 'in-place' as const,
+    ownerMode: 'isolated' as const,
+    ownerPairing: { ownerOpenId: `ou_owner_${i}`, pairedAt: NOW },
+    createdAt: NOW,
+    updatedAt: NOW
+  }))
+  await h.store.saveBotsConfig({ version: 2, bots, global: { sessionReuseEnabled: true } })
+  const anchors = Array.from({ length: 40 }, (_, i) => `msg:om_long_anchor_${i}`)
+  const saved = await h.store.upsertBinding({
+    ...GROUP,
+    conversationKey: 'conv_bounded_anchors',
+    anchorKeys: anchors
+  })
+  assert.equal(saved.anchorKeys?.length, 16)
+  assertBudget(h.writes)
+})
