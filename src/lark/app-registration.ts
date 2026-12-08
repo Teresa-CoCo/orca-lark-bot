@@ -33,6 +33,9 @@ export const MINIMAL_TENANT_SCOPES: readonly string[] = [
   'im:message.reactions:write_only'
 ]
 
+/** Optional sensitive tenant scope needed to receive non-@ group messages (exempt-group thread auto-reply, `/<BotName>` without @, group quoted context). */
+export const GROUP_MSG_TENANT_SCOPE = 'im:message.group_msg'
+
 /** Events the bridge needs, subscribed with the app (tenant) identity. */
 export const REQUIRED_TENANT_EVENTS: readonly string[] = ['im.message.receive_v1']
 
@@ -79,6 +82,13 @@ export function buildPrefillUrl(openBase: string, appId: string, addons?: Regist
   url.searchParams.set('clientID', appId)
   url.searchParams.set('addons', encodeAddons(sections))
   return url.toString()
+}
+
+/** Pre-filled launcher link requesting only `im:message.group_msg` for an existing Feishu app. */
+export function buildGroupMsgScopeUrl(openBase: string, appId: string): string {
+  return buildPrefillUrl(openBase, appId, {
+    scopes: { tenant: [GROUP_MSG_TENANT_SCOPE], user: [] }
+  })
 }
 
 export type AppRegistrationErrorCode =

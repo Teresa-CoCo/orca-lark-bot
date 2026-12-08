@@ -96,6 +96,8 @@ export interface FeishuBotProfile {
   extraRoutes: FeishuBotRouteMeta[]
   exemptGroups: ExemptGroupEntry[]
   allowGroupPrefixWithoutMention: boolean
+  /** Default true (`!== false`): continue exempt-group threads without re-@mentioning the bot. */
+  allowGroupThreadWithoutMention?: boolean
   groupReplyMode: GroupReplyMode
   ownerMode: OwnerMode
   ownerPairing: OwnerPairingState
@@ -238,6 +240,10 @@ export interface ConversationBinding {
   threadId?: string
   /** Bounded list (<= 16) of topic anchors (`thread:...`, `root:...`, `msg:...`). */
   anchorKeys?: string[]
+  /** Bounded list (<= 16) of Feishu outbound message_ids sent by this bot in this binding. */
+  botMessageIds?: string[]
+  /** Role of the most recent inbound trigger (`'owner'` or `'member'`), used for management caller auth. */
+  lastSenderRole?: 'owner' | 'member'
   createdAt: number
   updatedAt: number
 }
@@ -365,13 +371,16 @@ export interface FeishuBotRuntimeSnapshot {
   extraRoutes: FeishuBotRouteMeta[]
   exemptGroups: ExemptGroupEntry[]
   allowGroupPrefixWithoutMention: boolean
+  allowGroupThreadWithoutMention?: boolean
   groupReplyMode: GroupReplyMode
   ownerMode: OwnerMode
   ownerPairing: OwnerPairingState
   connection: ConnectionSnapshot
   registration: AppRegistrationSnapshot
-  /** Pre-filled Feishu launcher URL to add extended OpenAPI scopes (group/contact) for this app. */
+  /** Pre-filled Feishu launcher URL to add extended OpenAPI + group_msg scopes for this app. */
   extendedScopesUrl?: string
+  /** Pre-filled Feishu launcher URL to add only `im:message.group_msg` for this app. */
+  groupMsgScopeUrl?: string
 }
 
 export interface BridgeStats {
@@ -397,6 +406,7 @@ export interface BridgeSnapshot {
   allowedChatIds: string[]
   requestTimeoutSec: number
   allowGroupPrefixWithoutMention: boolean
+  allowGroupThreadWithoutMention?: boolean
   groupReplyMode: GroupReplyMode
   ownerPairing: OwnerPairingState
   recentRequests: RequestSummary[]

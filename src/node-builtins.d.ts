@@ -70,16 +70,26 @@ declare module 'node:http' {
 }
 
 declare module 'node:fs/promises' {
+  export interface FileStats {
+    size: number
+    isFile(): boolean
+    isDirectory(): boolean
+  }
   export function mkdir(path: string, options?: { recursive?: boolean; mode?: number }): Promise<string | undefined>
   export function writeFile(
     path: string,
-    data: string,
-    options?: { encoding?: 'utf8'; mode?: number }
+    data: string | Uint8Array,
+    options?: 'utf8' | { encoding?: 'utf8'; mode?: number }
   ): Promise<void>
   export function chmod(path: string, mode: number): Promise<void>
   export function rename(oldPath: string, newPath: string): Promise<void>
   export function unlink(path: string): Promise<void>
+  export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
   export function readFile(path: string, encoding: 'utf8'): Promise<string>
+  export function readFile(path: string): Promise<NodeBufferLike>
+  export function stat(path: string): Promise<FileStats>
+  export function realpath(path: string): Promise<string>
+  export function truncate(path: string, len?: number): Promise<void>
   export function access(path: string): Promise<void>
 }
 
@@ -98,7 +108,9 @@ declare module 'node:os' {
 }
 
 declare module 'node:path' {
+  export function basename(p: string): string
   export function dirname(p: string): string
+  export function extname(p: string): string
   export function join(...paths: string[]): string
   export function resolve(...paths: string[]): string
 }

@@ -32,6 +32,7 @@ export interface BotProfilePatch {
   domain?: string
   defaultTargetBot?: string
   allowGroupPrefixWithoutMention?: boolean
+  allowGroupThreadWithoutMention?: boolean
   groupReplyMode?: GroupReplyMode
   ownerMode?: OwnerMode
 }

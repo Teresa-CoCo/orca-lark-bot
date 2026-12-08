@@ -97,11 +97,20 @@ export function normalizeAnchorKeys(keys: readonly string[] | undefined): string
 
 function normalizeBinding(binding: ConversationBinding): ConversationBinding {
   const anchors = normalizeAnchorKeys(binding.anchorKeys)
+  const botMessageIds = normalizeAnchorKeys(binding.botMessageIds)
   const copy = { ...binding }
   if (anchors) {
     copy.anchorKeys = anchors
   } else {
     delete copy.anchorKeys
+  }
+  if (botMessageIds) {
+    copy.botMessageIds = botMessageIds
+  } else {
+    delete copy.botMessageIds
+  }
+  if (copy.lastSenderRole !== 'owner' && copy.lastSenderRole !== 'member') {
+    delete copy.lastSenderRole
   }
   return copy
 }
@@ -263,19 +272,39 @@ export class BridgeStore {
   async saveBotsConfig(config: BridgeBotsConfigV2): Promise<BridgeBotsConfigV2> {
     return this.enqueue(async () => {
       await this.load()
-      const next = structuredClone(config)
-      await writeBoundedValue(this.storage, STORAGE_KEYS.botsV2, next)
-      this.botsConfig = next
-      if (next.sharedOwner) {
-        this.sharedOwnerState = structuredClone(next.sharedOwner)
-      }
-      const defaultBot = next.bots.find((b) => b.id === DEFAULT_FEISHU_BOT_ID)
-      if (defaultBot) {
-        this.ownerState = structuredClone(defaultBot.ownerPairing)
-        await writeBoundedValue(this.storage, STORAGE_KEYS.owner, this.ownerState).catch(() => undefined)
-      }
-      return structuredClone(next)
+      return this.commitBotsConfig(config)
     })
+  }
+
+  /**
+   * Atomically reads, transforms, and persists `bridge:bots:v2` inside the store's write queue.
+   * Return `null` from `updater` to skip writing.
+   */
+  async updateBotsConfig(
+    updater: (current: BridgeBotsConfigV2 | null) => BridgeBotsConfigV2 | null
+  ): Promise<BridgeBotsConfigV2 | null> {
+    return this.enqueue(async () => {
+      await this.load()
+      const current = this.botsConfig ? structuredClone(this.botsConfig) : null
+      const next = updater(current)
+      if (!next) return null
+      return this.commitBotsConfig(next)
+    })
+  }
+
+  private async commitBotsConfig(config: BridgeBotsConfigV2): Promise<BridgeBotsConfigV2> {
+    const next = structuredClone(config)
+    await writeBoundedValue(this.storage, STORAGE_KEYS.botsV2, next)
+    this.botsConfig = next
+    if (next.sharedOwner) {
+      this.sharedOwnerState = structuredClone(next.sharedOwner)
+    }
+    const defaultBot = next.bots.find((b) => b.id === DEFAULT_FEISHU_BOT_ID)
+    if (defaultBot) {
+      this.ownerState = structuredClone(defaultBot.ownerPairing)
+      await writeBoundedValue(this.storage, STORAGE_KEYS.owner, this.ownerState).catch(() => undefined)
+    }
+    return structuredClone(next)
   }
 
   getSharedOwner(): SharedOwnerState {
@@ -409,6 +438,44 @@ export class BridgeStore {
     return Array.from(this.bindingsMap.values())
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .map((item) => structuredClone(item))
+  }
+
+  /** Lists all bindings across all Feishu bots belonging to `chatId` (used for multi-bot thread arbitration). */
+  listBindingsForChat(chatId: string): ConversationBinding[] {
+    const result: ConversationBinding[] = []
+    for (const b of this.bindingsMap.values()) {
+      if (b.chatId === chatId) {
+        result.push(structuredClone(b))
+      }
+    }
+    return result
+  }
+
+  /**
+   * Returns the `feishuBotId` of another bot that has already accepted/handled `messageId`,
+   * or `undefined` if no other bot has claimed it. Used as a concurrency/config-change safety net
+   * for non-@ group thread auto-replies.
+   */
+  findBotHandlingMessage(messageId: string, excludeBotId?: string): string | undefined {
+    const exclude = excludeBotId && excludeBotId.trim() ? excludeBotId.trim() : undefined
+    for (const rec of this.requestsMap.values()) {
+      if (rec.kind === 'notify') continue
+      if (rec.messageId !== messageId) continue
+      const botId = rec.feishuBotId ?? DEFAULT_FEISHU_BOT_ID
+      if (botId !== exclude) return botId
+    }
+    if (exclude !== DEFAULT_FEISHU_BOT_ID) {
+      if (this.dedupeMap.has(messageId) || this.dedupeMap.has(`${DEFAULT_FEISHU_BOT_ID}:${messageId}`)) {
+        return DEFAULT_FEISHU_BOT_ID
+      }
+    }
+    const suffix = `:${messageId}`
+    for (const key of this.dedupeMap.keys()) {
+      if (!key.endsWith(suffix)) continue
+      const botId = key.slice(0, key.length - suffix.length)
+      if (botId && botId !== exclude) return botId
+    }
+    return undefined
   }
 
   async upsertBinding(binding: ConversationBinding): Promise<ConversationBinding> {
