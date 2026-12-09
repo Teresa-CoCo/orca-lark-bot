@@ -43,7 +43,7 @@ export interface McpToolSummary {
 
 export const MCP_TOOL_QUICK_REFERENCE: readonly McpToolSummary[] = [
   { name: 'lark_bridge_report_progress', category: 'bridge', summary: '更新当前请求的飞书进度卡' },
-  { name: 'lark_bridge_complete', category: 'bridge', summary: '回传最终 Markdown 答复（超时后自动新消息补发）' },
+  { name: 'lark_bridge_complete', category: 'bridge', summary: '回传最终 Markdown 答复（超时后同步原地更新原卡并补发，支持 patch_only）' },
   { name: 'lark_bridge_fail', category: 'bridge', summary: '回传失败原因到飞书卡片' },
   { name: 'lark_bridge_notify', category: 'bridge', summary: '按 conversation_key 随时主动推送卡片' },
   { name: 'lark_bridge_takeover', category: 'bridge', summary: '主动向飞书发接管消息并原子绑定当前/指定 Orca 会话（仅 Owner）' },

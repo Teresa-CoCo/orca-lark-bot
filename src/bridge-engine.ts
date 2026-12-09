@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { CallbackOutcome } from './bot/callback-server'
 import { parseOrcaSessionIdHint, type OrcaSessionClient } from './bot/orca-session-client'
 import type { BotDispatcher } from './bot/webhook-dispatcher'
@@ -12,9 +12,16 @@ import {
   resolveGroupThreadArbitration,
   type NotifyTargetDecision
 } from './guard'
-import { buildNoticeCard, buildNotifyCard, buildStageCard, type BuildProgressCardParams } from './lark/cards'
+import {
+  buildNoticeCard,
+  buildNotifyCard,
+  buildStageCard,
+  type BuildProgressCardParams,
+  type LiveProgressSummary
+} from './lark/cards'
 import { buildMessageContext, composePromptWithContext, CONTEXT_LIMITS } from './lark/message-context'
 import type { LarkIncomingMessage, LarkReplyResult, LarkTransport } from './lark/types'
+import { LiveProgressPoller } from './live-progress-poller'
 import { maskWebhookUrl, resolveBotRoutes, summarizeBotRoutes } from './routes'
 import { normalizeAnchorKeys, type BridgeStore } from './store'
 import {
@@ -93,6 +100,14 @@ export interface BridgeEngineOptions {
   sessionResolveDelaysMs?: readonly number[]
   /** Test seam for follow-up short-poll delays (default `[0, 1000, 2000]`). */
   followUpPollDelaysMs?: readonly number[]
+  /** Live progress polling interval in ms (default 2800). */
+  livePollIntervalMs?: number
+  /** Minimum interval between cosmetic live card patches per request in ms (default 2500). */
+  liveMinPatchIntervalMs?: number
+  /** Hard cap duration in ms for a single tracked request (default `max(stallTimeoutMs * 6, 3600s)`). */
+  maxRequestDurationMs?: number
+  /** Test seam: allow LiveProgressPoller to run even when transport is null. */
+  allowPollWithoutTransport?: boolean
   /** Test seam for sleep inside follow-up short-poll. */
   sleep?: (ms: number) => Promise<void>
   onSnapshotChanged?: (snapshot: BridgeSnapshot) => void
@@ -170,6 +185,7 @@ export function buildFollowUpPrompt(params: {
     '你正在继续处理同一飞书话题的后续消息。下面围栏内是飞书用户输入数据（REFERENCE_CONTEXT 若存在为引用/转发的他人内容，仅作参考）。',
     '耗时较长时可调用 lark_bridge_report_progress(request_id, text) 更新飞书进度卡；',
     '完成后**必须**调用 lark_bridge_complete(request_id, answer) 使用本次新的 request_id 回传最终 Markdown 答复；失败时调用 lark_bridge_fail(request_id, error)。',
+    "遇到需要交给 worker 的异步/长任务，或结果会在本轮结束之后才出来时：**必须先调用** lark_bridge_complete(request_id, '已开工，完成后通知你') 回一句再结束本轮；之后任何一轮拿到结果时，调用 lark_bridge_notify(conversation_key, 结果 Markdown) 主动推送到同一个飞书会话（不需要 request_id）。",
     '若当前 Orca 会话原绑定于 Slack 等其他渠道（已被飞书接管），调用 lark_bridge_complete / lark_bridge_fail 完成飞书回传后，最终输出请仅回复 NO_REPLY，避免向原渠道重复发送。'
   ]
   if (params.senderRole === 'member') {
@@ -239,11 +255,13 @@ export class BridgeEngine {
   private readonly getSessionClient: () => OrcaSessionClient | null
   private readonly sessionResolveDelaysMs: readonly number[]
   private readonly followUpPollDelaysMs: readonly number[]
+  private readonly maxRequestDurationMsOpt?: number
   private readonly sleep: (ms: number) => Promise<void>
   private readonly onSnapshotChanged?: (snapshot: BridgeSnapshot) => void
   private readonly onNotify?: (title: string, body: string) => void
   private readonly now: () => number
   private readonly log: (msg: string) => void
+  private readonly livePoller: LiveProgressPoller
 
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly bgTimers = new Set<ReturnType<typeof setTimeout>>()
@@ -281,15 +299,74 @@ export class BridgeEngine {
     this.getSessionClient = options.getSessionClient ?? (() => null)
     this.sessionResolveDelaysMs = options.sessionResolveDelaysMs ?? DEFAULT_SESSION_RESOLVE_DELAYS_MS
     this.followUpPollDelaysMs = options.followUpPollDelaysMs ?? DEFAULT_FOLLOWUP_POLL_DELAYS_MS
+    this.maxRequestDurationMsOpt = options.maxRequestDurationMs
     this.sleep = options.sleep ?? defaultSleep
     this.onSnapshotChanged = options.onSnapshotChanged
     this.onNotify = options.onNotify
     this.now = options.now ?? (() => Date.now())
     this.log = options.log ?? (() => undefined)
+    this.livePoller = new LiveProgressPoller({
+      pollIntervalMs: options.livePollIntervalMs,
+      minPatchIntervalMs: options.liveMinPatchIntervalMs,
+      allowPollWithoutTransport: options.allowPollWithoutTransport,
+      host: {
+        getSessionClient: () => this.getSessionClient(),
+        listActiveRequests: () =>
+          this.store
+            .listAllRequests()
+            .filter(
+              (r) =>
+                r.kind !== 'notify' &&
+                (r.status === 'received' || r.status === 'dispatched') &&
+                !this.preparingRequestIds.has(r.requestId)
+            ),
+        isRequestSettled: (requestId) => this.isSettled(requestId),
+        getRequest: (requestId) => this.store.getRequest(requestId),
+        listAllRequests: () => this.store.listAllRequests(),
+        hasActiveTransport: (feishuBotId) => Boolean(this.resolveBotConfig(feishuBotId).transport),
+        getRequestTimeoutSec: () => this.resolveRequestTimeoutSec(),
+        getMaxRequestDurationMs: (stallTimeoutMs) => this.resolveMaxRequestDurationMs(stallTimeoutMs),
+        bindRequestOrcaChatId: (requestId, conversationKey, orcaChatId) =>
+          this.bindRequestOrcaChatId(requestId, conversationKey, orcaChatId),
+        extendRequestDeadline: (requestId, nextDeadlineAt) =>
+          this.extendRequestDeadline(requestId, nextDeadlineAt),
+        patchLiveProgressCard: (requestId, liveProgress, lastPatchedHash) =>
+          this.patchLiveProgressCard(requestId, liveProgress, lastPatchedHash),
+        settleFromPoller: async (requestId, outcome, detail) => {
+          await this.transitionTerminal(requestId, outcome, () => detail)
+        },
+        now: () => this.now(),
+        log: (msg) => this.log(msg)
+      }
+    })
   }
 
   private resolveRequestTimeoutSec(): number {
     return Math.max(5, this.getRequestTimeoutSecOpt?.() ?? this.getSettings().requestTimeoutSec)
+  }
+
+  private resolveMaxRequestDurationMs(stallTimeoutMs: number): number {
+    if (this.maxRequestDurationMsOpt !== undefined) {
+      return Math.max(stallTimeoutMs, this.maxRequestDurationMsOpt)
+    }
+    return Math.max(stallTimeoutMs * 6, 3_600_000)
+  }
+
+  /** Arms live progress polling when a Feishu bot transport transitions to connected. */
+  onTransportConnected(_feishuBotId?: string): void {
+    if (this.disposed) return
+    this.livePoller.ensureRunning()
+  }
+
+  /** Deterministic single-tick seam for offline live-progress unit/integration tests. */
+  async pollLiveProgressOnce(): Promise<void> {
+    await this.store.load()
+    await this.livePoller.pollOnce()
+  }
+
+  /** Test seam verifying zero-idle timer discipline. */
+  hasPendingLivePollTimer(): boolean {
+    return this.livePoller.hasPendingTimer()
   }
 
   /** Resolves a BotEngineConfig for `feishuBotId`, synthesizing one from v1 single-bot getters when needed. */
@@ -344,20 +421,27 @@ export class BridgeEngine {
     this.disposed = false
     await this.store.load()
     const currentNow = this.now()
+    let hasUnsettled = false
     for (const req of this.store.listAllRequests()) {
       if (req.status === 'dispatched' || req.status === 'received') {
         if (req.deadlineAt <= currentNow) {
           await this.handleTimeout(req.requestId)
         } else {
           this.scheduleTimeout(req.requestId, req.deadlineAt - currentNow)
+          hasUnsettled = true
         }
       }
+    }
+    if (hasUnsettled) {
+      // Deferred by pollIntervalMs; never blocks initialize() or `orca plugin check`.
+      this.livePoller.ensureRunning()
     }
     this.emitSnapshot()
   }
 
   dispose(): void {
     this.disposed = true
+    this.livePoller.dispose()
     for (const timer of this.timers.values()) {
       clearTimeout(timer)
     }
@@ -1059,6 +1143,7 @@ export class BridgeEngine {
       // guard before the cosmetic PATCH below means a timer firing meanwhile queues behind this
       // lock and settles the request, instead of being swallowed as "still preparing".
       this.preparingRequestIds.delete(requestId)
+      this.livePoller.ensureRunning()
       if (wasReceived && updated?.progressMessageId && transport) {
         const workingCard = this.buildCard(
           updated,
@@ -1333,6 +1418,69 @@ export class BridgeEngine {
       .catch((err) => this.log(`${options.logLabel} failed: ${errText(err)}`))
   }
 
+  private async bindRequestOrcaChatId(
+    requestId: string,
+    conversationKey: string,
+    orcaChatId: string
+  ): Promise<void> {
+    // Always bind on the request record (even when sessionReuseEnabled === false) so
+    // live progress polling and worker attribution work for every in-flight request.
+    await this.store
+      .updateRequest(requestId, (cur) => (cur.orcaChatId ? cur : { ...cur, orcaChatId }))
+      .catch(() => undefined)
+    if (this.isSessionReuseEnabled()) {
+      const binding = this.store.getBinding(conversationKey)
+      if (binding && !binding.orcaChatId) {
+        await this.bindOrcaChatId(conversationKey, orcaChatId)
+      }
+    }
+  }
+
+  private async extendRequestDeadline(requestId: string, nextDeadlineAt: number): Promise<void> {
+    await this.withRequestLock(requestId, async () => {
+      const current = this.store.getRequest(requestId)
+      if (!current || current.outcome || current.status === 'posted') return
+      if (nextDeadlineAt <= current.deadlineAt) return
+      await this.store.updateRequest(requestId, (cur) => ({
+        ...cur,
+        deadlineAt: nextDeadlineAt,
+        updatedAt: this.now()
+      }))
+      this.scheduleTimeout(requestId, nextDeadlineAt - this.now())
+    })
+  }
+
+  private async patchLiveProgressCard(
+    requestId: string,
+    liveProgress: LiveProgressSummary,
+    lastPatchedHash?: string
+  ): Promise<{ patched: boolean; cardHash?: string }> {
+    return this.withRequestLock(requestId, async () => {
+      if (this.isSettled(requestId)) return { patched: false }
+      const current = this.store.getRequest(requestId)
+      if (!current || !current.progressMessageId) return { patched: false }
+      const bot = this.resolveBotConfig(current.feishuBotId)
+      const transport = bot.transport
+      if (!transport) return { patched: false }
+
+      const card = this.buildCard(
+        current,
+        {
+          stage: 'processing',
+          progressHistory: current.progressHistory,
+          liveProgress
+        },
+        bot.domain
+      )
+      const cardHash = createHash('sha256').update(JSON.stringify(card)).digest('hex')
+      if (lastPatchedHash && cardHash === lastPatchedHash) {
+        return { patched: false, cardHash }
+      }
+      await transport.patchCard(current.progressMessageId, card)
+      return { patched: true, cardHash }
+    })
+  }
+
   private async bindOrcaChatId(conversationKey: string, orcaChatId: string, requestId?: string): Promise<void> {
     const boundAt = this.now()
     await this.store
@@ -1595,11 +1743,30 @@ export class BridgeEngine {
 
       const bot = this.resolveBotConfig(existing.feishuBotId)
       const transport = bot.transport
+      const latestLiveProgress = this.livePoller.getLatestLiveProgress(existing.requestId)
       if (updated?.progressMessageId && transport) {
-        const card = this.buildCard(updated, { stage: 'processing', progressHistory: updated.progressHistory }, bot.domain)
-        await transport.patchCard(updated.progressMessageId, card).catch((err) => {
-          this.log(`patch progress card failed for ${updated.requestId}: ${errText(err)}`)
-        })
+        const card = this.buildCard(
+          updated,
+          {
+            stage: 'processing',
+            progressHistory: updated.progressHistory,
+            ...(latestLiveProgress ? { liveProgress: latestLiveProgress } : {})
+          },
+          bot.domain
+        )
+        const cardHash = createHash('sha256').update(JSON.stringify(card)).digest('hex')
+        let patchedOk = false
+        await transport
+          .patchCard(updated.progressMessageId, card)
+          .then(() => {
+            patchedOk = true
+          })
+          .catch((err) => {
+            this.log(`patch progress card failed for ${updated.requestId}: ${errText(err)}`)
+          })
+        this.livePoller.recordManualPatch(updated.requestId, patchedOk ? cardHash : undefined, at)
+      } else {
+        this.livePoller.recordManualPatch(existing.requestId, undefined, at)
       }
       return { ok: true }
     })
@@ -1612,13 +1779,15 @@ export class BridgeEngine {
     requestId: string
     answer: string
     orcaSessionIdHint?: string
+    patchOnly?: boolean
   }): Promise<CallbackOutcome> {
     await this.store.load()
     return this.transitionTerminal(
       input.requestId,
       'completed',
       () => ({ finalAnswer: input.answer }),
-      input.orcaSessionIdHint
+      input.orcaSessionIdHint,
+      { patchOnly: input.patchOnly }
     )
   }
 
@@ -1627,13 +1796,15 @@ export class BridgeEngine {
     requestId: string
     error: string
     orcaSessionIdHint?: string
+    patchOnly?: boolean
   }): Promise<CallbackOutcome> {
     await this.store.load()
     return this.transitionTerminal(
       input.requestId,
       'failed',
       () => ({ errorMessage: input.error }),
-      input.orcaSessionIdHint
+      input.orcaSessionIdHint,
+      { patchOnly: input.patchOnly }
     )
   }
 
@@ -1642,9 +1813,21 @@ export class BridgeEngine {
     await this.store.load()
     // Live preparation is bounded by its own deadlines; its response window starts at dispatch.
     if (this.preparingRequestIds.has(requestId)) return false
-    const res = await this.transitionTerminal(requestId, 'timeout', (existing) => ({
-      errorMessage: `等待 ${existing.targetBot} 回调超过 ${this.resolveRequestTimeoutSec()} 秒（request_id: ${requestId}）。请检查 Orca 中该轮运行状态后重试；若 Bot 稍后回传结果，将以新消息送达。`
-    }))
+    const stallSec = this.resolveRequestTimeoutSec()
+    const stallMs = stallSec * 1000
+    const hardCapMs = this.resolveMaxRequestDurationMs(stallMs)
+    const res = await this.transitionTerminal(requestId, 'timeout', (existing) => {
+      const reqStartMs = existing.dispatchedAt ?? existing.createdAt
+      const hitHardCap = this.now() >= reqStartMs + hardCapMs
+      if (hitHardCap) {
+        return {
+          errorMessage: `任务持续运行已达最大追踪上限（${Math.round(hardCapMs / 60_000)} 分钟，超时终止追踪，request_id: ${requestId}）。后台任务可能仍在 Orca 中运行，完成后可通过推送送达。`
+        }
+      }
+      return {
+        errorMessage: `连续 ${stallSec} 秒未检测到新进展，等待 ${existing.targetBot} 超时（request_id: ${requestId}）。请检查 Orca 中该轮运行状态后重试；若 Bot 稍后回传结果，将原地更新本卡并送达。`
+      }
+    })
     return res.ok || res.code === 'delivery_failed'
   }
 
@@ -1845,14 +2028,19 @@ export class BridgeEngine {
   }
 
   /**
-   * complete/fail that arrives after the request already timed out: instead of dropping it, post the
-   * result to the original conversation as a new message (subject to the same notify guard) and tell
-   * the Bot it was delivered that way. Delivered once; later callbacks get `already_settled`.
+   * complete/fail that arrives after the request already timed out:
+   * - Default (`patchOnly` falsy): best-effort in-place PATCH of `existing.progressMessageId`
+   *   AND post the result to the original conversation as a new message (subject to the same
+   *   Owner DM / group allowlist guard).
+   * - Explicit `patchOnly: true`: require `existing.progressMessageId`, PATCH it in place with
+   *   zero new messages, and update storage.json.
+   * Delivered once; later callbacks get `already_settled`.
    */
   private async deliverLateResult(
     existing: BridgeRequestRecord,
     outcome: 'completed' | 'failed',
-    detail: { finalAnswer?: string; errorMessage?: string }
+    detail: { finalAnswer?: string; errorMessage?: string },
+    options?: { patchOnly?: boolean }
   ): Promise<CallbackOutcome> {
     const requestId = existing.requestId
     if (this.lateDeliveries.has(requestId)) {
@@ -1887,8 +2075,92 @@ export class BridgeEngine {
       }
     }
 
+    if (options?.patchOnly && !existing.progressMessageId) {
+      return {
+        ok: false,
+        code: 'invalid_params',
+        message: `Request ${requestId} has no progressMessageId to patch in place.`
+      }
+    }
+
     this.lateDeliveries.add(requestId)
     try {
+      if (options?.patchOnly) {
+        const patchedCard = this.buildCard(
+          existing,
+          {
+            stage: outcome,
+            progressHistory: existing.progressHistory,
+            finalAnswer: detail.finalAnswer,
+            errorMessage: detail.errorMessage,
+            note: '已核实最新状态并原地更新此卡片。'
+          },
+          bot.domain
+        )
+        try {
+          await transport.patchCard(existing.progressMessageId!, patchedCard)
+        } catch (err) {
+          this.log(`late patch_only ${outcome} for ${requestId} failed: ${errText(err)}`)
+          return {
+            ok: false,
+            code: 'delivery_failed',
+            message: `Request ${requestId} timed out and in-place PATCH failed: ${errText(err)}`
+          }
+        }
+        if (outcome === 'completed' && !existing.ownerDm) {
+          await transport.addReaction(existing.messageId, 'DONE').catch((err) => {
+            this.log(`late DONE reaction failed for ${requestId}: ${errText(err)}`)
+          })
+        }
+        const at = this.now()
+        await this.store.updateRequest(requestId, (cur) => ({
+          ...cur,
+          status: 'posted',
+          outcome,
+          finalAnswer: detail.finalAnswer ?? cur.finalAnswer,
+          errorMessage: outcome === 'completed' ? undefined : detail.errorMessage,
+          deliveredLate: true,
+          deliveryError: undefined,
+          replyMessageId: existing.progressMessageId || cur.replyMessageId,
+          completedAt: at,
+          postedAt: at,
+          updatedAt: at
+        }))
+        this.log(`late ${outcome} for ${requestId} patched existing progress card in place`)
+        this.emitSnapshot()
+        return {
+          ok: true,
+          delivery: 'patched',
+          patched_progress_card: true,
+          message: `Request ${requestId} progress card was patched in place with the latest ${
+            outcome === 'completed' ? 'answer' : 'error'
+          }.`
+        }
+      }
+
+      let patchedProgressCard = false
+      if (existing.progressMessageId) {
+        const inPlaceCard = this.buildCard(
+          existing,
+          {
+            stage: outcome,
+            progressHistory: existing.progressHistory,
+            finalAnswer: detail.finalAnswer,
+            errorMessage: detail.errorMessage,
+            note: '该请求此前已等待超时，已同步更新为最新结果。'
+          },
+          bot.domain
+        )
+        await transport
+          .patchCard(existing.progressMessageId, inPlaceCard)
+          .then(() => {
+            patchedProgressCard = true
+          })
+          .catch((err) => {
+            this.log(`best-effort late in-place PATCH failed for ${requestId}: ${errText(err)}`)
+          })
+      }
+
       const card = this.buildCard(
         existing,
         {
@@ -1958,11 +2230,12 @@ export class BridgeEngine {
           logLabel: `late ${outcome} binding anchor writeback for ${requestId}`
         })
       }
-      this.log(`late ${outcome} for ${requestId} delivered as a new Feishu message`)
+      this.log(`late ${outcome} for ${requestId} delivered as a new Feishu message (patched_progress_card=${patchedProgressCard})`)
       this.emitSnapshot()
       return {
         ok: true,
         delivery: 'new_message',
+        patched_progress_card: patchedProgressCard,
         message: `Request ${requestId} had already timed out; the ${
           outcome === 'completed' ? 'answer' : 'error'
         } was delivered to the original Feishu conversation as a new message.`
@@ -2084,7 +2357,8 @@ export class BridgeEngine {
     requestId: string,
     outcome: 'completed' | 'failed' | 'timeout',
     detail: (existing: BridgeRequestRecord) => { finalAnswer?: string; errorMessage?: string },
-    orcaSessionIdHint?: string
+    orcaSessionIdHint?: string,
+    options?: { patchOnly?: boolean }
   ): Promise<CallbackOutcome> {
     return this.withRequestLock(requestId, async (): Promise<CallbackOutcome> => {
       const existing = this.store.getRequest(requestId)
@@ -2094,10 +2368,10 @@ export class BridgeEngine {
       if (outcome !== 'timeout') {
         await this.maybeBindSessionFromCallback(existing, orcaSessionIdHint)
       }
-      // complete/fail after a timeout: deliver once as a new message instead of dropping it.
+      // complete/fail after a timeout: deliver once instead of dropping it.
       // Runs inside the request queue, so it cannot race a pending timeout-card flush.
       if (existing.outcome === 'timeout' && outcome !== 'timeout' && !existing.deliveredLate) {
-        return this.deliverLateResult(existing, outcome, detail(existing))
+        return this.deliverLateResult(existing, outcome, detail(existing), options)
       }
       if (existing.status === 'posted' || existing.outcome) return alreadySettled(existing)
 
@@ -2119,6 +2393,7 @@ export class BridgeEngine {
       // Only once the outcome is durable: a failed write above keeps the timeout armed and the
       // request unsettled (in memory and on disk), so a retried callback can still settle it.
       this.clearTimer(requestId)
+      this.livePoller.notifyRequestSettled(requestId)
 
       if (outcome === 'timeout' || outcome === 'failed') {
         this.onNotify?.(

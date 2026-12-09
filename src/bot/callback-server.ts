@@ -15,8 +15,13 @@ export interface CallbackOutcome {
   /** `delivery_failed`: the result was recorded but could not be posted to Feishu yet (retried on reconnect). */
   code?: 'not_found' | 'already_settled' | 'invalid_params' | 'forbidden' | 'unavailable' | 'delivery_failed'
   message?: string
-  /** `new_message`: delivered as a fresh Feishu message (proactive notify or late complete/fail after timeout). */
-  delivery?: 'new_message'
+  /**
+   * `new_message`: delivered as a fresh Feishu message (proactive notify or default late complete/fail after timeout).
+   * `patched`: updated the timed-out progress card in place (`patch_only: true`) with zero new messages.
+   */
+  delivery?: 'new_message' | 'patched'
+  /** True when an existing timed-out progress card was updated in place during late delivery. */
+  patched_progress_card?: boolean
   /** Opaque id of a proactive notify record (shown in the panel request flow). */
   notify_id?: string
 }
@@ -32,11 +37,13 @@ export interface CallbackHandlers {
     requestId: string
     answer: string
     orcaSessionIdHint?: string
+    patchOnly?: boolean
   }): Promise<CallbackOutcome>
   onFail(input: {
     requestId: string
     error: string
     orcaSessionIdHint?: string
+    patchOnly?: boolean
   }): Promise<CallbackOutcome>
   onNotify(input: { conversationKey: string; text: string }): Promise<CallbackOutcome>
   /** Optional multi-bot Feishu OpenAPI / takeover provider for MCP tools. */
@@ -307,10 +314,22 @@ export class LocalCallbackServer {
       if (!answer.trim()) {
         return { ok: false, code: 'invalid_params', message: 'Missing required string field: answer' }
       }
-      return this.handlers.onComplete({ requestId, answer, ...(orcaSessionIdHint ? { orcaSessionIdHint } : {}) })
+      const patchOnly = body.patch_only === true
+      return this.handlers.onComplete({
+        requestId,
+        answer,
+        ...(orcaSessionIdHint ? { orcaSessionIdHint } : {}),
+        ...(patchOnly ? { patchOnly: true } : {})
+      })
     }
     const error = typeof body.error === 'string' && body.error.trim() ? body.error.trim() : 'Unknown error'
-    return this.handlers.onFail({ requestId, error, ...(orcaSessionIdHint ? { orcaSessionIdHint } : {}) })
+    const patchOnly = body.patch_only === true
+    return this.handlers.onFail({
+      requestId,
+      error,
+      ...(orcaSessionIdHint ? { orcaSessionIdHint } : {}),
+      ...(patchOnly ? { patchOnly: true } : {})
+    })
   }
 
   private mapOutcomeStatus(outcome: CallbackOutcome): number {

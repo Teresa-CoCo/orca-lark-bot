@@ -58,12 +58,17 @@ const FALLBACK_TOOLS = [
   {
     name: 'lark_bridge_complete',
     description:
-      'Deliver the final Markdown answer back to the exact Feishu message/thread bound to request_id. If the request already timed out, the answer is posted to the same conversation as a new message.',
+      'Deliver the final Markdown answer back to the exact Feishu message/thread bound to request_id. If the request already timed out, updates the timed-out card in place and posts a new message (pass patch_only: true to only update the card in place).',
     inputSchema: {
       type: 'object',
       properties: {
         request_id: { type: 'string', description: 'Opaque request_id from the Feishu webhook payload.' },
-        answer: { type: 'string', description: 'Final Markdown answer to send to Feishu.' }
+        answer: { type: 'string', description: 'Final Markdown answer to send to Feishu.' },
+        patch_only: {
+          type: 'boolean',
+          description:
+            'Optional (for already timed-out requests): when true, only PATCH the existing progress card in place without posting a new Feishu message.'
+        }
       },
       required: ['request_id', 'answer']
     }
@@ -71,12 +76,17 @@ const FALLBACK_TOOLS = [
   {
     name: 'lark_bridge_fail',
     description:
-      'Mark a Feishu request as failed and surface the error on its bound Feishu card. If the request already timed out, the error is posted to the same conversation as a new message.',
+      'Mark a Feishu request as failed and surface the error on its bound Feishu card. If the request already timed out, updates the timed-out card in place and posts a new message (pass patch_only: true to only update the card in place).',
     inputSchema: {
       type: 'object',
       properties: {
         request_id: { type: 'string', description: 'Opaque request_id from the Feishu webhook payload.' },
-        error: { type: 'string', description: 'Clear failure description for the user.' }
+        error: { type: 'string', description: 'Clear failure description for the user.' },
+        patch_only: {
+          type: 'boolean',
+          description:
+            'Optional (for already timed-out requests): when true, only PATCH the existing progress card in place without posting a new Feishu message.'
+        }
       },
       required: ['request_id', 'error']
     }

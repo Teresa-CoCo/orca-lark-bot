@@ -1288,6 +1288,7 @@ export class BridgeWorkerController {
     const prev = rt.transportStatus
     rt.transportStatus = status
     if (prev.state !== 'connected' && status.state === 'connected' && !this.stopped) {
+      this.engine.onTransportConnected(botId)
       void this.engine.flushPendingDeliveries(botId).catch((err) => {
         this.orca.log(`pending delivery flush failed for ${botId}: ${err instanceof Error ? err.message : String(err)}`)
       })

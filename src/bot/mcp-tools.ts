@@ -65,12 +65,17 @@ export const BRIDGE_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'lark_bridge_complete',
     description:
-      'Finish a Feishu request by delivering the final answer to the original Feishu message/thread bound to `request_id`. If the request already timed out, the answer is posted to the same conversation as a new message.',
+      'Finish a Feishu request by delivering the final answer to the original Feishu message/thread bound to `request_id`. If the request already timed out, the timed-out card is updated in place and the answer is also posted as a new message (pass `patch_only: true` to update only the timed-out card in place with zero new messages).',
     inputSchema: {
       type: 'object',
       properties: {
         request_id: { type: 'string', description: 'Opaque request_id from the Feishu webhook payload.' },
-        answer: { type: 'string', description: 'Final Markdown answer to post back to Feishu.' }
+        answer: { type: 'string', description: 'Final Markdown answer to post back to Feishu.' },
+        patch_only: {
+          type: 'boolean',
+          description:
+            'Optional (for already timed-out requests): when true, only PATCH the existing progress card in place without posting a new Feishu message.'
+        }
       },
       required: ['request_id', 'answer']
     }
@@ -78,12 +83,17 @@ export const BRIDGE_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'lark_bridge_fail',
     description:
-      'Mark a Feishu request as failed and show a clear error state on the Feishu card bound to `request_id`. If the request already timed out, the error is posted to the same conversation as a new message.',
+      'Mark a Feishu request as failed and show a clear error state on the Feishu card bound to `request_id`. If the request already timed out, the timed-out card is updated in place and the error is also posted as a new message (pass `patch_only: true` to update only the timed-out card in place with zero new messages).',
     inputSchema: {
       type: 'object',
       properties: {
         request_id: { type: 'string', description: 'Opaque request_id from the Feishu webhook payload.' },
-        error: { type: 'string', description: 'Human-readable failure reason.' }
+        error: { type: 'string', description: 'Human-readable failure reason.' },
+        patch_only: {
+          type: 'boolean',
+          description:
+            'Optional (for already timed-out requests): when true, only PATCH the existing progress card in place without posting a new Feishu message.'
+        }
       },
       required: ['request_id', 'error']
     }
