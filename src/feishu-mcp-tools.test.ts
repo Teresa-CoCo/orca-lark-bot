@@ -340,7 +340,7 @@ test('Feishu 99991672 permission errors return structured missing_scopes and app
   assert.match(String(res2.apply_url), /^https:\/\/open\.feishu\.cn\/page\/launcher\?clientID=cli_perm_app&addons=/)
 })
 
-test('real subprocess scripts/mcp-bridge.mjs proxies OpenAPI tools via /mcp and falls back to all 19 tools with 3-way schema parity when offline', async () => {
+test('real subprocess scripts/mcp-bridge.mjs proxies OpenAPI tools via /mcp and falls back to all 20 tools with 3-way schema parity when offline', async () => {
   const calls: RecordedCall[] = []
   const client = makeMockFeishuClient({ botId: 'default', appId: 'cli_e2e', appSecret: 'sec_e2e', calls })
   const runtimeFilePath = join(tmpdir(), `orca-lark-mcp-openapi-${process.pid}-${Date.now()}.json`)
@@ -431,7 +431,7 @@ test('real subprocess scripts/mcp-bridge.mjs proxies OpenAPI tools via /mcp and 
     await server.stop()
   }
 
-  // Offline fallback: missing runtime.json still returns all 19 tools from tools/list AND matches ALL_MCP_TOOLS + MCP_TOOL_QUICK_REFERENCE!
+  // Offline fallback: missing runtime.json still returns all 20 tools from tools/list AND matches ALL_MCP_TOOLS + MCP_TOOL_QUICK_REFERENCE!
   const offlineChild = spawn('node', [scriptPath], {
     env: { ...process.env, ORCA_LARK_BRIDGE_RUNTIME: join(tmpdir(), 'nonexistent-runtime-file.json') },
     stdio: ['pipe', 'pipe', 'pipe']
@@ -457,9 +457,9 @@ test('real subprocess scripts/mcp-bridge.mjs proxies OpenAPI tools via /mcp and 
       tools: Array<{ name: string; inputSchema: { required?: string[]; properties?: Record<string, unknown> } }>
     }
   ).tools
-  assert.equal(offlineTools.length, 19)
-  assert.equal(ALL_MCP_TOOLS.length, 19)
-  assert.equal(MCP_TOOL_QUICK_REFERENCE.length, 19)
+  assert.equal(offlineTools.length, 20)
+  assert.equal(ALL_MCP_TOOLS.length, 20)
+  assert.equal(MCP_TOOL_QUICK_REFERENCE.length, 20)
 
   // 3-way strict consistency: tool names & exact order across offline mcp-bridge, ALL_MCP_TOOLS, and MCP_TOOL_QUICK_REFERENCE.
   const offlineNames = offlineTools.map((t) => t.name)
