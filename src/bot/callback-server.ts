@@ -39,7 +39,7 @@ export interface CallbackHandlers {
     orcaSessionIdHint?: string
   }): Promise<CallbackOutcome>
   onNotify(input: { conversationKey: string; text: string }): Promise<CallbackOutcome>
-  /** Optional multi-bot Feishu OpenAPI provider for the 10 Feishu OpenAPI MCP tools. */
+  /** Optional multi-bot Feishu OpenAPI / takeover provider for MCP tools. */
   openApiProvider?: FeishuMcpToolsProvider
 }
 
@@ -366,7 +366,7 @@ export class LocalCallbackServer {
         resultPayload = (await this.dispatchCallback('fail', args, orcaSessionIdHint)) as unknown as Record<string, unknown>
       } else if (toolName === 'lark_bridge_notify') {
         resultPayload = (await this.dispatchCallback('notify', args, orcaSessionIdHint)) as unknown as Record<string, unknown>
-      } else if (isOpenApiToolName(toolName)) {
+      } else if (toolName === 'lark_bridge_takeover' || isOpenApiToolName(toolName)) {
         resultPayload = await executeOpenApiMcpTool(
           toolName,
           args,

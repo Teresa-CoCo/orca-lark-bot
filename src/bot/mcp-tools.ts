@@ -4,7 +4,10 @@ import {
   VALID_FEISHU_FILE_TYPES,
   type FeishuOpenApiClient
 } from '../lark/openapi-client'
-import type { ConnectionState, ExemptGroupEntry } from '../types'
+import type { ConnectionState, ExemptGroupEntry, FeishuChatType } from '../types'
+import { parseOrcaSessionIdHint } from './orca-session-client'
+
+const TAKEOVER_MSG_TYPES = ['markdown', 'text', 'post', 'interactive'] as const
 
 export interface McpToolDefinition {
   name: string
@@ -99,6 +102,53 @@ export const BRIDGE_MCP_TOOLS: readonly McpToolDefinition[] = [
         text: { type: 'string', description: 'Markdown message to post into that Feishu conversation.' }
       },
       required: ['conversation_key', 'text']
+    }
+  },
+  {
+    name: 'lark_bridge_takeover',
+    description:
+      'Proactively send a takeover summary message to a Feishu group or DM and atomically bind it to an existing Orca chat session so subsequent Feishu replies and lark_file_send route back to the same Orca session. Owner sessions only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        bot_id: BOT_IDENTITY_PROPS.bot_id,
+        app_id: BOT_IDENTITY_PROPS.app_id,
+        receive_id: {
+          type: 'string',
+          description: 'Target Feishu group chat_id or DM ID (required unless alias chat_id is provided).'
+        },
+        chat_id: {
+          type: 'string',
+          description: 'Alias for receive_id (when both are provided, receive_id takes precedence).'
+        },
+        receive_id_type: {
+          type: 'string',
+          description: 'Destination ID type: chat_id (default), open_id, union_id, user_id, or email.'
+        },
+        content: {
+          description: 'Takeover summary message content sent to Feishu (Markdown string, plain string, JSON string, or object).'
+        },
+        msg_type: {
+          type: 'string',
+          enum: [...TAKEOVER_MSG_TYPES],
+          description: 'Message type: markdown (default) | text | post | interactive.'
+        },
+        orca_chat_id: {
+          type: 'string',
+          description: 'Optional Orca chat session UUID to bind (auto-resolved from x-orca-session-id header when omitted).'
+        },
+        target_bot: {
+          type: 'string',
+          description: 'Optional target Orca Bot name (defaults to the Feishu bot defaultTargetBot).'
+        },
+        chat_type: {
+          type: 'string',
+          enum: ['group', 'p2p'],
+          description: 'Optional Feishu chat type: "group" or "p2p" (defaults to "group" when receive_id_type is "chat_id", else "p2p").'
+        },
+        uuid: { type: 'string', description: 'Optional idempotency UUID (<= 50 chars).' }
+      },
+      required: ['content']
     }
   }
 ]
@@ -247,7 +297,7 @@ export const OPENAPI_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'lark_message_send',
     description:
-      'Send a message to a Feishu chat or user via POST /open-apis/im/v1/messages. Supports msg_type "text", "post", "interactive", or convenience "markdown" (auto-wrapped into a Feishu JSON 2.0 card).',
+      'Send a message to a Feishu chat or user via POST /open-apis/im/v1/messages. Supports msg_type "text", "post", "interactive", or convenience "markdown" (auto-wrapped into a Feishu JSON 2.0 card). Set bind_current_chat=true (Owner sessions only) to atomically bind the sent message to an Orca chat session.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -256,7 +306,24 @@ export const OPENAPI_MCP_TOOLS: readonly McpToolDefinition[] = [
         receive_id_type: { type: 'string', description: 'Destination ID type (default "chat_id").' },
         msg_type: { type: 'string', description: 'Message type: text | post | interactive | markdown (default "text").' },
         content: { description: 'Message content (plain string, Markdown string, JSON string, or object).' },
-        uuid: { type: 'string', description: 'Optional idempotency UUID (<= 50 chars).' }
+        uuid: { type: 'string', description: 'Optional idempotency UUID (<= 50 chars).' },
+        bind_current_chat: {
+          type: 'boolean',
+          description: 'When true (Owner sessions only), atomically bind the sent message to an Orca chat session.'
+        },
+        orca_chat_id: {
+          type: 'string',
+          description: 'Optional Orca chat session UUID when bind_current_chat=true (auto-resolved from x-orca-session-id header when omitted).'
+        },
+        target_bot: {
+          type: 'string',
+          description: 'Optional target Orca Bot name when bind_current_chat=true (defaults to the Feishu bot defaultTargetBot).'
+        },
+        chat_type: {
+          type: 'string',
+          enum: ['group', 'p2p'],
+          description: 'Optional Feishu chat type ("group" | "p2p") when bind_current_chat=true.'
+        }
       },
       required: ['receive_id', 'content']
     }
@@ -506,6 +573,26 @@ export interface ConversationFileTarget {
   isOwnerDm?: boolean
 }
 
+export interface OutboundTakeoverBindingInput {
+  feishuBotId: string
+  chatId: string
+  chatType: FeishuChatType
+  messageId: string
+  rootId?: string
+  threadId?: string
+  orcaChatId: string
+  targetBot?: string
+}
+
+export interface OutboundTakeoverBindingResult {
+  conversationKey: string
+  targetBot: string
+  chatId: string
+  rootMessageId: string
+  threadId?: string
+  isExemptGroup: boolean
+}
+
 export interface FeishuMcpToolsProvider {
   listBots(): FeishuApiBotContext[]
   resolveBotIdByConversationKey(conversationKey: string): string | undefined
@@ -533,9 +620,13 @@ export interface FeishuMcpToolsProvider {
     conversationKey: string,
     reply: { messageId: string; rootId?: string; threadId?: string }
   ) => Promise<void>
+  registerOutboundTakeoverBinding?: (
+    input: OutboundTakeoverBindingInput
+  ) => Promise<OutboundTakeoverBindingResult>
 }
 
 const TOOL_FALLBACK_SCOPES: Record<string, readonly string[]> = {
+  lark_bridge_takeover: ['im:message:send_as_bot'],
   lark_chat_create: ['im:chat:create'],
   lark_chat_add_members: ['im:chat.members:write_only'],
   lark_chat_list: ['im:chat:readonly'],
@@ -994,7 +1085,59 @@ async function authorizeIfSupported(
   return provider.authorizeManagementAction(args, meta)
 }
 
-/** Executes one of the 15 Feishu OpenAPI / management MCP tools through the plugin's per-bot OpenAPI clients. */
+function readNonEmptyField(obj: Record<string, unknown>, key: string): string | undefined {
+  const val = obj[key]
+  if (typeof val !== 'string') return undefined
+  const trimmed = val.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function resolveTakeoverOrcaChatId(
+  args: Record<string, unknown>,
+  meta?: McpToolExecutionMeta
+): { ok: true; orcaChatId: string } | { ok: false; message: string } {
+  if (args.orca_chat_id !== undefined && args.orca_chat_id !== null) {
+    if (typeof args.orca_chat_id !== 'string') {
+      return { ok: false, message: 'Invalid orca_chat_id: expected an Orca session UUID string.' }
+    }
+    const trimmed = args.orca_chat_id.trim()
+    if (trimmed.length > 0) {
+      const parsed = parseOrcaSessionIdHint(trimmed)
+      if (!parsed) {
+        return {
+          ok: false,
+          message: 'Invalid orca_chat_id: must be a valid UUID (optionally prefixed with orca_session_id:).'
+        }
+      }
+      return { ok: true, orcaChatId: parsed }
+    }
+  }
+  const fromHeader = parseOrcaSessionIdHint(meta?.orcaSessionIdHint)
+  if (!fromHeader) {
+    return {
+      ok: false,
+      message:
+        'Missing or invalid orca_chat_id: pass a valid Orca session UUID in orca_chat_id or call from an Orca session carrying x-orca-session-id.'
+    }
+  }
+  return { ok: true, orcaChatId: fromHeader }
+}
+
+function resolveTakeoverChatType(
+  args: Record<string, unknown>,
+  receiveIdType: string
+): { ok: true; chatType: FeishuChatType } | { ok: false; message: string } {
+  if (args.chat_type !== undefined && args.chat_type !== null) {
+    const raw = readOptionalString(args, 'chat_type')
+    if (raw !== 'group' && raw !== 'p2p') {
+      return { ok: false, message: 'Invalid chat_type: must be "group" or "p2p".' }
+    }
+    return { ok: true, chatType: raw }
+  }
+  return { ok: true, chatType: receiveIdType === 'chat_id' ? 'group' : 'p2p' }
+}
+
+/** Executes one of the Feishu OpenAPI, management, or outbound takeover MCP tools. */
 export async function executeOpenApiMcpTool(
   toolName: string,
   args: Record<string, unknown>,
@@ -1084,12 +1227,106 @@ export async function executeOpenApiMcpTool(
     }
   }
 
-  // `lark_file_send` reads a local file path and uploads it externally: enforce Owner auth BEFORE
-  // touching the filesystem or Feishu API to prevent prompt-injection local file exfiltration.
-  if (toolName === 'lark_file_send') {
+  // `lark_file_send`, `lark_bridge_takeover`, and `lark_message_send({ bind_current_chat: true })`
+  // require Owner caller authorization BEFORE touching local files or sending any Feishu message.
+  const bindCurrentChat = toolName === 'lark_message_send' && readOptionalBool(args, 'bind_current_chat') === true
+  if (toolName === 'lark_file_send' || toolName === 'lark_bridge_takeover' || bindCurrentChat) {
     const auth = await authorizeIfSupported(args, provider, meta)
     if (!auth.allowed) {
       return { ok: false, code: 'forbidden', reason: auth.reason, message: auth.message }
+    }
+  }
+
+  let validatedTakeover:
+    | {
+        receiveId: string
+        receiveIdType: string
+        msgType: string
+        orcaChatId: string
+        chatType: FeishuChatType
+        targetBot?: string
+        uuid?: string
+      }
+    | undefined
+
+  if (toolName === 'lark_bridge_takeover') {
+    const receiveId = readOptionalString(args, 'receive_id') ?? readOptionalString(args, 'chat_id')
+    if (!receiveId) {
+      return {
+        ok: false,
+        code: 'invalid_argument',
+        message: 'Missing required string field: receive_id (or alias chat_id)'
+      }
+    }
+    if (args.content === undefined || args.content === null || (typeof args.content === 'string' && !args.content.trim())) {
+      return { ok: false, code: 'invalid_argument', message: 'Missing required field: content' }
+    }
+    const receiveIdType = readOptionalString(args, 'receive_id_type') ?? 'chat_id'
+    const rawMsgType = readOptionalString(args, 'msg_type')
+    const normalizedMsgType = (rawMsgType ?? 'markdown').toLowerCase()
+    if (!(TAKEOVER_MSG_TYPES as readonly string[]).includes(normalizedMsgType)) {
+      return {
+        ok: false,
+        code: 'invalid_argument',
+        message: `Invalid msg_type "${rawMsgType}": must be one of markdown, text, post, interactive.`
+      }
+    }
+    const chatTypeRes = resolveTakeoverChatType(args, receiveIdType)
+    if (!chatTypeRes.ok) {
+      return { ok: false, code: 'invalid_argument', message: chatTypeRes.message }
+    }
+    const orcaChatRes = resolveTakeoverOrcaChatId(args, meta)
+    if (!orcaChatRes.ok) {
+      return { ok: false, code: 'invalid_argument', message: orcaChatRes.message }
+    }
+    if (!provider.registerOutboundTakeoverBinding) {
+      return {
+        ok: false,
+        code: 'unavailable',
+        message: 'Outbound takeover binding is unavailable in this runtime.'
+      }
+    }
+    validatedTakeover = {
+      receiveId,
+      receiveIdType,
+      msgType: normalizedMsgType,
+      orcaChatId: orcaChatRes.orcaChatId,
+      chatType: chatTypeRes.chatType,
+      targetBot: readOptionalString(args, 'target_bot'),
+      uuid: readOptionalString(args, 'uuid')
+    }
+  } else if (bindCurrentChat) {
+    const receiveIdType = readOptionalString(args, 'receive_id_type') ?? 'chat_id'
+    const chatTypeRes = resolveTakeoverChatType(args, receiveIdType)
+    if (!chatTypeRes.ok) {
+      return { ok: false, code: 'invalid_argument', message: chatTypeRes.message }
+    }
+    const orcaChatRes = resolveTakeoverOrcaChatId(args, meta)
+    if (!orcaChatRes.ok) {
+      return { ok: false, code: 'invalid_argument', message: orcaChatRes.message }
+    }
+    if (!provider.registerOutboundTakeoverBinding) {
+      return {
+        ok: false,
+        code: 'unavailable',
+        message: 'Outbound takeover binding is unavailable in this runtime.'
+      }
+    }
+    const receiveId = readOptionalString(args, 'receive_id')
+    if (!receiveId) {
+      return { ok: false, code: 'invalid_argument', message: 'Missing required string field: receive_id' }
+    }
+    if (args.content === undefined || args.content === null || (typeof args.content === 'string' && !args.content.trim())) {
+      return { ok: false, code: 'invalid_argument', message: 'Missing required field: content' }
+    }
+    validatedTakeover = {
+      receiveId,
+      receiveIdType,
+      msgType: readOptionalString(args, 'msg_type') ?? 'text',
+      orcaChatId: orcaChatRes.orcaChatId,
+      chatType: chatTypeRes.chatType,
+      targetBot: readOptionalString(args, 'target_bot'),
+      uuid: readOptionalString(args, 'uuid')
     }
   }
 
@@ -1464,20 +1701,111 @@ export async function executeOpenApiMcpTool(
         return { ok: true, bot_id: botId, data }
       }
 
+      case 'lark_bridge_takeover': {
+        const takeover = validatedTakeover!
+        const data = await client.sendMessage({
+          receiveId: takeover.receiveId,
+          receiveIdType: takeover.receiveIdType,
+          msgType: takeover.msgType,
+          content: args.content,
+          uuid: takeover.uuid
+        })
+        const messageId = readNonEmptyField(data, 'message_id')
+        const rootId = readNonEmptyField(data, 'root_id')
+        const threadId = readNonEmptyField(data, 'thread_id')
+        const resolvedChatId =
+          readNonEmptyField(data, 'chat_id') ??
+          (takeover.receiveIdType === 'chat_id' ? takeover.receiveId : undefined)
+        if (!messageId || !resolvedChatId) {
+          return {
+            ok: false,
+            code: 'api_error',
+            bot_id: botId,
+            message: !messageId
+              ? 'Feishu sendMessage response did not include message_id; cannot register takeover binding.'
+              : 'Feishu sendMessage response did not include chat_id; pass receive_id_type="chat_id" to bind this conversation.',
+            data
+          }
+        }
+        const bound = await provider.registerOutboundTakeoverBinding!({
+          feishuBotId: botId,
+          chatId: resolvedChatId,
+          chatType: takeover.chatType,
+          messageId,
+          rootId,
+          threadId,
+          orcaChatId: takeover.orcaChatId,
+          targetBot: takeover.targetBot ?? descriptor.default_target_bot
+        })
+        return {
+          ok: true,
+          bot_id: botId,
+          conversation_key: bound.conversationKey,
+          orca_chat_id: takeover.orcaChatId,
+          target_bot: bound.targetBot,
+          chat_id: bound.chatId,
+          message_id: messageId,
+          root_id: rootId ?? bound.rootMessageId,
+          ...(bound.threadId ?? threadId ? { thread_id: bound.threadId ?? threadId } : {}),
+          is_exempt_group: bound.isExemptGroup,
+          data
+        }
+      }
+
       case 'lark_message_send': {
         const receiveId = readOptionalString(args, 'receive_id')
         if (!receiveId) return invalid('Missing required string field: receive_id')
         if (args.content === undefined || args.content === null || (typeof args.content === 'string' && !args.content.trim())) {
           return invalid('Missing required field: content')
         }
+        const receiveIdType = readOptionalString(args, 'receive_id_type') ?? 'chat_id'
         const data = await client.sendMessage({
           receiveId,
-          receiveIdType: readOptionalString(args, 'receive_id_type'),
+          receiveIdType,
           msgType: readOptionalString(args, 'msg_type'),
           content: args.content,
           uuid: readOptionalString(args, 'uuid')
         })
-        return { ok: true, bot_id: botId, data }
+        if (!validatedTakeover) {
+          return { ok: true, bot_id: botId, data }
+        }
+        const messageId = readNonEmptyField(data, 'message_id')
+        const rootId = readNonEmptyField(data, 'root_id')
+        const threadId = readNonEmptyField(data, 'thread_id')
+        const resolvedChatId =
+          readNonEmptyField(data, 'chat_id') ??
+          (receiveIdType === 'chat_id' ? receiveId : undefined)
+        if (!messageId || !resolvedChatId) {
+          return {
+            ok: false,
+            code: 'api_error',
+            bot_id: botId,
+            message: !messageId
+              ? 'Feishu sendMessage response did not include message_id; cannot bind current chat.'
+              : 'Feishu sendMessage response did not include chat_id; pass receive_id_type="chat_id" to bind current chat.',
+            data
+          }
+        }
+        const bound = await provider.registerOutboundTakeoverBinding!({
+          feishuBotId: botId,
+          chatId: resolvedChatId,
+          chatType: validatedTakeover.chatType,
+          messageId,
+          rootId,
+          threadId,
+          orcaChatId: validatedTakeover.orcaChatId,
+          targetBot: validatedTakeover.targetBot ?? descriptor.default_target_bot
+        })
+        return {
+          ok: true,
+          bot_id: botId,
+          data,
+          bound: true,
+          conversation_key: bound.conversationKey,
+          orca_chat_id: validatedTakeover.orcaChatId,
+          target_bot: bound.targetBot,
+          is_exempt_group: bound.isExemptGroup
+        }
       }
 
       case 'lark_message_reply': {

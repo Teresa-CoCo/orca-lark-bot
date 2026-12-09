@@ -1,6 +1,6 @@
 // Orca trusted-worker entry for Lark Bot Bridge.
 // Runs one or more persistent Feishu WebSocket transports + a shared authenticated loopback
-// callback & MCP server (19 tools), persists dedupe/bindings/owner/v2 bot profiles in orca.storage,
+// callback & MCP server (20 tools), persists dedupe/bindings/owner/v2 bot profiles in orca.storage,
 // stores all App Secrets & Webhook URLs in orca.secrets, updates Orca's status bar, and answers
 // the right-sidebar TSX panel via orca.panels.handle.
 
@@ -690,7 +690,18 @@ export class BridgeWorkerController {
       listExemptGroups: (botIds) => this.listExemptGroupsSummary(botIds),
       mutateExemptGroups: (input) => this.mutateExemptGroupsInternal(input),
       resolveConversationTarget: (conversationKey) => this.resolveConversationTargetForFileSend(conversationKey),
-      recordOutboundAnchors: (conversationKey, reply) => this.engine.recordOutboundAnchors(conversationKey, reply)
+      recordOutboundAnchors: (conversationKey, reply) => this.engine.recordOutboundAnchors(conversationKey, reply),
+      registerOutboundTakeoverBinding: async (input) => {
+        const { binding, isExemptGroup } = await this.engine.registerOutboundTakeoverBinding(input)
+        return {
+          conversationKey: binding.conversationKey,
+          targetBot: binding.targetBot,
+          chatId: binding.chatId,
+          rootMessageId: binding.rootMessageId ?? input.messageId,
+          ...(binding.threadId ? { threadId: binding.threadId } : {}),
+          isExemptGroup
+        }
+      }
     }
   }
 

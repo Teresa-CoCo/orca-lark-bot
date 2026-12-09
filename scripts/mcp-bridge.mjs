@@ -11,7 +11,7 @@
  * worker restarts and ephemeral port changes are completely transparent to the Bot.
  *
  * `tools/list` queries `${runtime.callbackUrl}/mcp` dynamically (falling back to the
- * built-in 19-tool manifest when the worker is offline). `tools/call` forwards JSON-RPC
+ * built-in 20-tool manifest when the worker is offline). `tools/call` forwards JSON-RPC
  * directly to `${runtime.callbackUrl}/mcp` and optionally attaches `x-orca-session-id`
  * when `ORCA_SESSION_ID` is present in the environment.
  */
@@ -95,6 +95,28 @@ const FALLBACK_TOOLS = [
         text: { type: 'string', description: 'Markdown message to post into that Feishu conversation.' }
       },
       required: ['conversation_key', 'text']
+    }
+  },
+  {
+    name: 'lark_bridge_takeover',
+    description:
+      'Proactively send a takeover summary message to a Feishu group or DM and atomically bind it to an existing Orca chat session (Owner sessions only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        bot_id: BOT_IDENTITY_PROPS.bot_id,
+        app_id: BOT_IDENTITY_PROPS.app_id,
+        receive_id: { type: 'string' },
+        chat_id: { type: 'string' },
+        receive_id_type: { type: 'string' },
+        content: {},
+        msg_type: { type: 'string', enum: ['markdown', 'text', 'post', 'interactive'] },
+        orca_chat_id: { type: 'string' },
+        target_bot: { type: 'string' },
+        chat_type: { type: 'string', enum: ['group', 'p2p'] },
+        uuid: { type: 'string' }
+      },
+      required: ['content']
     }
   },
   {
@@ -192,7 +214,8 @@ const FALLBACK_TOOLS = [
   },
   {
     name: 'lark_message_send',
-    description: 'Send a message to a Feishu chat or user (supports msg_type "markdown" auto-card wrapper).',
+    description:
+      'Send a message to a Feishu chat or user (supports msg_type "markdown" auto-card wrapper and optional bind_current_chat takeover binding).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -201,7 +224,11 @@ const FALLBACK_TOOLS = [
         receive_id_type: { type: 'string' },
         msg_type: { type: 'string' },
         content: {},
-        uuid: { type: 'string' }
+        uuid: { type: 'string' },
+        bind_current_chat: { type: 'boolean' },
+        orca_chat_id: { type: 'string' },
+        target_bot: { type: 'string' },
+        chat_type: { type: 'string', enum: ['group', 'p2p'] }
       },
       required: ['receive_id', 'content']
     }

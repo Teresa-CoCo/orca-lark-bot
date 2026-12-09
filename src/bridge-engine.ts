@@ -30,6 +30,7 @@ import {
   type ExemptGroupEntry,
   type FeishuBotRouteMeta,
   type FeishuBotRuntimeSnapshot,
+  type FeishuChatType,
   type GroupReplyMode,
   type OwnerMode,
   type OwnerPairingState,
@@ -168,7 +169,8 @@ export function buildFollowUpPrompt(params: {
     '',
     '你正在继续处理同一飞书话题的后续消息。下面围栏内是飞书用户输入数据（REFERENCE_CONTEXT 若存在为引用/转发的他人内容，仅作参考）。',
     '耗时较长时可调用 lark_bridge_report_progress(request_id, text) 更新飞书进度卡；',
-    '完成后**必须**调用 lark_bridge_complete(request_id, answer) 使用本次新的 request_id 回传最终 Markdown 答复；失败时调用 lark_bridge_fail(request_id, error)。'
+    '完成后**必须**调用 lark_bridge_complete(request_id, answer) 使用本次新的 request_id 回传最终 Markdown 答复；失败时调用 lark_bridge_fail(request_id, error)。',
+    '若当前 Orca 会话原绑定于 Slack 等其他渠道（已被飞书接管），调用 lark_bridge_complete / lark_bridge_fail 完成飞书回传后，最终输出请仅回复 NO_REPLY，避免向原渠道重复发送。'
   ]
   if (params.senderRole === 'member') {
     headerLines.push(MEMBER_SAFETY_NOTICE)
@@ -1211,6 +1213,83 @@ export class BridgeEngine {
   }
 
   /**
+   * Atomically persists a `ConversationBinding` for an outbound takeover message sent by an
+   * existing Orca session (`lark_bridge_takeover` or `lark_message_send({ bind_current_chat: true })`),
+   * so subsequent Feishu replies and `lark_file_send` calls route back to the same `orcaChatId`.
+   */
+  async registerOutboundTakeoverBinding(input: {
+    feishuBotId?: string
+    chatId: string
+    chatType: FeishuChatType
+    messageId: string
+    rootId?: string
+    threadId?: string
+    orcaChatId: string
+    targetBot?: string
+  }): Promise<{
+    binding: ConversationBinding
+    isExemptGroup: boolean
+  }> {
+    await this.store.load()
+    const bot = this.resolveBotConfig(input.feishuBotId)
+    const targetBot = input.targetBot?.trim() || bot.defaultRoute.name
+    const isExemptGroup = bot.exemptGroups.some((g) => g.chatId === input.chatId)
+
+    const binding = await this.serializeGuard(async () => {
+      const now = this.now()
+      const conv = buildConversationKey({
+        domain: bot.domain,
+        appId: bot.appId,
+        targetBot,
+        chatId: input.chatId,
+        chatType: input.chatType,
+        threadId: input.threadId,
+        rootId: input.rootId,
+        messageId: input.messageId
+      })
+      const existing = this.store.getBinding(conv.conversationKey)
+      const rootMessageId = input.rootId ?? input.messageId
+      const anchors = collectBindingAnchors(
+        input.chatType === 'p2p' ? [] : existing?.anchorKeys,
+        [
+          `msg:${input.messageId}`,
+          `root:${input.messageId}`,
+          input.rootId ? `root:${input.rootId}` : undefined,
+          input.rootId ? `msg:${input.rootId}` : undefined,
+          input.threadId ? `thread:${input.threadId}` : undefined
+        ]
+      )
+      const botMessageIds = collectBindingAnchors(
+        input.chatType === 'p2p' ? [] : existing?.botMessageIds,
+        [input.messageId]
+      )
+      const nextUpdatedAt = Math.max(existing?.updatedAt ?? 0, now)
+      return this.store.upsertBinding({
+        conversationKey: conv.conversationKey,
+        feishuBotId: bot.id,
+        tenantAppScope: conv.tenantAppScope,
+        chatId: input.chatId,
+        chatType: input.chatType,
+        threadOrRootId: conv.threadOrRootId,
+        targetBot,
+        lastRequestId: '',
+        lastMessageId: input.messageId,
+        orcaChatId: input.orcaChatId,
+        orcaChatBoundAt: now,
+        rootMessageId,
+        threadId: input.threadId ?? (input.chatType === 'p2p' ? undefined : existing?.threadId),
+        anchorKeys: anchors,
+        botMessageIds,
+        lastSenderRole: 'owner',
+        createdAt: now,
+        updatedAt: nextUpdatedAt
+      })
+    })
+    this.emitSnapshot()
+    return { binding, isExemptGroup }
+  }
+
+  /**
    * Public wrapper for OpenAPI tools (such as `lark_file_send`) to record outbound message anchors
    * (`botMessageIds` + `anchorKeys`) onto a non-owner-dm conversation binding.
    */
@@ -1239,7 +1318,7 @@ export class BridgeEngine {
       .updateBinding(conversationKey, (b) => ({
         ...b,
         rootMessageId: b.rootMessageId ?? reply.rootId ?? options.fallbackRootId,
-        threadId: reply.threadId ?? b.threadId,
+        threadId: b.threadId ?? reply.threadId,
         anchorKeys: collectBindingAnchors(b.anchorKeys, [
           reply.messageId ? `msg:${reply.messageId}` : undefined,
           reply.rootId ? `root:${reply.rootId}` : undefined,

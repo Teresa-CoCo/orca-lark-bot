@@ -546,7 +546,14 @@ export function evaluateIncomingMessage(
   }
 
   const { ownerState, now, defaultRoute, routes } = ctx
-  const inheritedRoute = ctx.inheritedTargetBot ? findBotRouteByName(routes, ctx.inheritedTargetBot) : undefined
+  const inheritedBotName = ctx.inheritedTargetBot?.trim()
+  const inheritedRoute = inheritedBotName
+    ? (findBotRouteByName(routes, inheritedBotName) ?? {
+        name: inheritedBotName,
+        webhookUrl: defaultRoute.webhookUrl,
+        isDefault: false
+      })
+    : undefined
 
   if (msg.chatType === 'p2p') {
     // Unpaired state: shared union_id auto-pair, one-click creator prebind, or 6-digit `/pair`.
