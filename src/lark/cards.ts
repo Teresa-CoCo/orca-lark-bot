@@ -1,5 +1,6 @@
 import type { ProgressEntry } from '../types'
 import { truncateRunes } from './message-content'
+import { escapeInlineCode, REDACT_LIMITS, redactProgressText } from './redact'
 
 /**
  * Upper bound for the whole serialized card (UTF-8 bytes). Feishu rejects card content above
@@ -57,12 +58,31 @@ function fitCard(text: string, render: (body: string) => Record<string, unknown>
 
 export type CardStage = 'received' | 'processing' | 'completed' | 'failed' | 'timeout'
 
+export interface LiveWorkerSummary {
+  dispatchId: string
+  harnessModel: string
+  workspace?: string
+  title?: string
+  state: 'working' | 'waiting_human' | 'completed' | 'failed' | 'stopped'
+  latestAction?: string
+}
+
+export interface LiveProgressSummary {
+  mainState: 'working' | 'background_workers' | 'waiting_human' | 'queued'
+  mainToolName?: string
+  mainToolState?: 'running' | 'completed' | 'error'
+  mainToolCount?: number
+  workers: LiveWorkerSummary[]
+  overflowWorkersCount?: number
+}
+
 export interface BuildProgressCardParams {
   stage: CardStage
   botName: string
   requestId: string
   promptPreview: string
   progressHistory?: readonly ProgressEntry[]
+  liveProgress?: LiveProgressSummary
   finalAnswer?: string
   errorMessage?: string
   /** Optional grey note shown above the body (e.g. late delivery after timeout). */
@@ -155,6 +175,85 @@ export function buildMarkdownCard(text: string): Record<string, unknown> {
   }))
 }
 
+function formatLiveProgressMarkdown(
+  live: LiveProgressSummary,
+  recentSteps: readonly ProgressEntry[]
+): string {
+  const sections: string[] = []
+
+  const toolCountText =
+    typeof live.mainToolCount === 'number' && live.mainToolCount > 0 ? `已调用 ${live.mainToolCount} 次` : ''
+  let mainDetail = ''
+  if (live.mainToolName) {
+    const safeTool = escapeInlineCode(redactProgressText(live.mainToolName, 40))
+    const stateLabel =
+      live.mainToolState === 'running'
+        ? '运行中'
+        : live.mainToolState === 'error'
+          ? '异常'
+          : live.mainToolState === 'completed'
+            ? '已完成'
+            : ''
+    const parenParts = [stateLabel, toolCountText].filter(Boolean)
+    const suffix = parenParts.length > 0 ? `（${parenParts.join('，')}）` : ''
+    mainDetail = ` · 最近工具 \`${safeTool}\`${suffix}`
+  } else if (toolCountText) {
+    mainDetail = `（${toolCountText}）`
+  }
+
+  const mainLabel =
+    live.mainState === 'background_workers'
+      ? '⏳ 等待后台 Worker 完成'
+      : live.mainState === 'waiting_human'
+        ? '⏸ **待人工确认**'
+        : live.mainState === 'queued'
+          ? '🕒 排队启动中'
+          : '🔄 执行中'
+  sections.push(`**主会话**：${mainLabel}${mainDetail}`)
+
+  const visibleWorkers = live.workers.slice(0, 3)
+  const overflow = live.overflowWorkersCount ?? Math.max(0, live.workers.length - visibleWorkers.length)
+  if (visibleWorkers.length > 0 || overflow > 0) {
+    const workerLines: string[] = ['**下属 Harness / Worker**']
+    for (const w of visibleWorkers) {
+      const badge =
+        w.state === 'waiting_human'
+          ? '⏸ **待人工确认**'
+          : w.state === 'completed'
+            ? '✅'
+            : w.state === 'failed'
+              ? '❌'
+              : w.state === 'stopped'
+                ? '⏹'
+                : '🔄'
+      const model = escapeInlineCode(redactProgressText(w.harnessModel || 'worker', 48))
+      const wsPart = w.workspace ? ` · \`${escapeInlineCode(redactProgressText(w.workspace, 40))}\`` : ''
+      const titlePart = w.title ? ` — ${redactProgressText(w.title, REDACT_LIMITS.workerTitle)}` : ''
+      workerLines.push(`- ${badge} \`${model}\`${wsPart}${titlePart}`)
+      if (w.state === 'waiting_human') {
+        const extra = w.latestAction ? ` · ${truncate(w.latestAction, REDACT_LIMITS.reasoning)}` : ''
+        workerLines.push(`  ↳ ⚠ 需要人工在 Orca 中确认后继续${extra}`)
+      } else if (w.latestAction) {
+        workerLines.push(`  ↳ ${truncate(w.latestAction, 120)}`)
+      }
+    }
+    if (overflow > 0) {
+      workerLines.push(`- …另有 +${overflow} 个后台 Worker`)
+    }
+    sections.push(workerLines.join('\n'))
+  }
+
+  if (recentSteps.length > 0) {
+    const lines = recentSteps.map((entry) => {
+      const text = truncate(entry.text, CARD_TEXT_LIMITS.progressText)
+      return entry.stage ? `- **${truncate(entry.stage, CARD_TEXT_LIMITS.progressStage)}**：${text}` : `- ${text}`
+    })
+    sections.push(`**阶段汇报**\n${lines.join('\n')}`)
+  }
+
+  return sections.join('\n\n')
+}
+
 /**
  * Builds a Feishu Interactive Card (JSON 2.0) for each stage of the Bot request lifecycle.
  */
@@ -163,20 +262,28 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
   // footer and text, and must not be able to exhaust the card byte budget on its own.
   const params = { ...input, botName: truncate(input.botName, MAX_BOT_NAME_RUNES) }
   const meta = STAGE_META[params.stage]
+  const headerTitle =
+    params.stage === 'processing' && params.liveProgress?.mainState === 'background_workers'
+      ? `${params.botName} · 后台 Worker 执行中`
+      : `${params.botName} · ${meta.title}`
   let mainText: string
 
   if (params.stage === 'received') {
     mainText = `**${params.botName}** 已接收请求，正在派发处理…\n> ${truncate(params.promptPreview, CARD_TEXT_LIMITS.prompt)}`
   } else if (params.stage === 'processing') {
     const recentSteps = (params.progressHistory ?? []).slice(-CARD_TEXT_LIMITS.progressEntries)
-    const lines =
-      recentSteps.length > 0
-        ? recentSteps.map((entry) => {
-            const text = truncate(entry.text, CARD_TEXT_LIMITS.progressText)
-            return entry.stage ? `- **${truncate(entry.stage, CARD_TEXT_LIMITS.progressStage)}**：${text}` : `- ${text}`
-          })
-        : [`- 已交由 **${params.botName}** 推进中，等待阶段汇报…`]
-    mainText = `**当前进展**\n${lines.join('\n')}`
+    if (params.liveProgress) {
+      mainText = formatLiveProgressMarkdown(params.liveProgress, recentSteps)
+    } else {
+      const lines =
+        recentSteps.length > 0
+          ? recentSteps.map((entry) => {
+              const text = truncate(entry.text, CARD_TEXT_LIMITS.progressText)
+              return entry.stage ? `- **${truncate(entry.stage, CARD_TEXT_LIMITS.progressStage)}**：${text}` : `- ${text}`
+            })
+          : [`- 已交由 **${params.botName}** 推进中，等待阶段汇报…`]
+      mainText = `**当前进展**\n${lines.join('\n')}`
+    }
   } else if (params.stage === 'completed') {
     mainText = truncate(params.finalAnswer?.trim() || '（Bot 已完成处理，但未返回正文）', CARD_TEXT_LIMITS.answer)
   } else if (params.stage === 'timeout') {
@@ -213,7 +320,7 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
         template: meta.template,
         title: {
           tag: 'plain_text',
-          content: `${params.botName} · ${meta.title}`
+          content: headerTitle
         }
       },
       body: {

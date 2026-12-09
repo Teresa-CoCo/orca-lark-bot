@@ -1,6 +1,7 @@
 import type { TransportMode } from '../types'
 import { FeishuDirectTransport, type FeishuDirectTransportOptions } from './feishu-transport'
 import { describeMessageContent, parseRawMessageItems } from './message-content'
+import { FeishuOpenApiError, parseRetryAfterMs, RATE_LIMIT_FEISHU_CODES } from './openapi-client'
 import type {
   LarkIncomingMessage,
   LarkMessageHandler,
@@ -33,7 +34,12 @@ function assertSdkOk<T>(res: unknown, label: string): SdkResponse<T> & Record<st
     throw new Error(`Feishu node-sdk ${label} returned no response code`)
   }
   if (envelope.code !== 0) {
-    throw new Error(`Feishu node-sdk ${label} failed (code=${envelope.code}): ${envelope.msg ?? 'unknown'}`)
+    throw new FeishuOpenApiError({
+      message: `Feishu node-sdk ${label} failed (code=${envelope.code}): ${envelope.msg ?? 'unknown'}`,
+      httpStatus: RATE_LIMIT_FEISHU_CODES.has(envelope.code) ? 429 : 200,
+      feishuCode: envelope.code,
+      feishuMsg: envelope.msg
+    })
   }
   return envelope
 }
@@ -183,8 +189,41 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     label: string,
     req: Omit<SdkRequest, 'timeout'> & { timeout?: number }
   ): Promise<SdkResponse<T> & Record<string, unknown>> {
-    const res = await this.client.request({ ...req, timeout: req.timeout ?? FEISHU_HTTP_TIMEOUT_MS })
-    return assertSdkOk<T>(res, label)
+    try {
+      const res = await this.client.request({ ...req, timeout: req.timeout ?? FEISHU_HTTP_TIMEOUT_MS })
+      return assertSdkOk<T>(res, label)
+    } catch (err) {
+      if (err instanceof FeishuOpenApiError) throw err
+      const axiosResp =
+        err && typeof err === 'object' && 'response' in err
+          ? (err as { response?: { status?: unknown; headers?: Record<string, unknown>; data?: unknown } }).response
+          : undefined
+      if (axiosResp && typeof axiosResp === 'object') {
+        const httpStatus = typeof axiosResp.status === 'number' ? axiosResp.status : 0
+        const data =
+          axiosResp.data && typeof axiosResp.data === 'object' && !Array.isArray(axiosResp.data)
+            ? (axiosResp.data as { code?: unknown; msg?: unknown })
+            : undefined
+        const feishuCode = typeof data?.code === 'number' ? data.code : undefined
+        const feishuMsg =
+          typeof data?.msg === 'string'
+            ? data.msg
+            : typeof axiosResp.data === 'string' && axiosResp.data.trim()
+              ? axiosResp.data.trim().slice(0, 200)
+              : undefined
+        const retryAfterMs = parseRetryAfterMs(axiosResp.headers)
+        if (httpStatus === 429 || (feishuCode !== undefined && RATE_LIMIT_FEISHU_CODES.has(feishuCode)) || feishuCode !== undefined) {
+          throw new FeishuOpenApiError({
+            message: `Feishu node-sdk ${label} failed (HTTP ${httpStatus}, code=${feishuCode}): ${feishuMsg ?? (err instanceof Error ? err.message : 'unknown')}`,
+            httpStatus: httpStatus || 500,
+            feishuCode,
+            feishuMsg,
+            retryAfterMs
+          })
+        }
+      }
+      throw err
+    }
   }
 
   private messagePath(messageId: string, suffix = ''): string {

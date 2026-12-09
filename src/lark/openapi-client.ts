@@ -7,6 +7,7 @@ import { BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, type LarkBotInfo } from '.
 const SAFE_PATH_SEGMENT_RE = /^[A-Za-z0-9_.-]{1,128}$/
 const TOKEN_INVALID_CODES = new Set([99991663, 99991668, 99991664])
 const PERMISSION_DENIED_CODE = 99991672
+export const RATE_LIMIT_FEISHU_CODES = new Set([99991400, 11232, 230020])
 export const MAX_FEISHU_FILE_BYTES = 30 * 1024 * 1024
 export const VALID_FEISHU_FILE_TYPES = ['opus', 'mp4', 'pdf', 'doc', 'xls', 'ppt', 'stream'] as const
 export type FeishuUploadFileType = (typeof VALID_FEISHU_FILE_TYPES)[number]
@@ -63,10 +64,55 @@ interface FeishuApiEnvelope<T = unknown> {
   error?: FeishuErrorDetail
 }
 
+function readHeaderValue(
+  headers: Headers | Record<string, unknown> | undefined,
+  name: string
+): string | undefined {
+  if (!headers) return undefined
+  if (typeof (headers as Headers).get === 'function') {
+    const val = (headers as Headers).get(name)
+    return typeof val === 'string' && val.trim() ? val.trim() : undefined
+  }
+  const target = name.toLowerCase()
+  for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+    if (k.toLowerCase() !== target) continue
+    if (typeof v === 'string' && v.trim()) return v.trim()
+    if (typeof v === 'number' && Number.isFinite(v)) return String(v)
+    if (Array.isArray(v) && typeof v[0] === 'string' && v[0].trim()) return v[0].trim()
+  }
+  return undefined
+}
+
+/**
+ * Parses Feishu `x-ogw-ratelimit-reset` or standard `retry-after` headers into a bounded
+ * backoff duration in milliseconds (`[1_000, 60_000]`).
+ */
+export function parseRetryAfterMs(
+  headers: Headers | Record<string, unknown> | undefined,
+  nowMs = Date.now()
+): number | undefined {
+  const raw = readHeaderValue(headers, 'x-ogw-ratelimit-reset') ?? readHeaderValue(headers, 'retry-after')
+  if (!raw) return undefined
+  const num = Number(raw)
+  if (Number.isFinite(num) && num > 0) {
+    // Relative seconds (Feishu standard, e.g. 1..3600) vs Unix epoch seconds fallback
+    const ms = num > 1_000_000_000 ? num * 1000 - nowMs : num * 1000
+    return Math.min(60_000, Math.max(1_000, Math.ceil(ms)))
+  }
+  const parsedDate = Date.parse(raw)
+  if (Number.isFinite(parsedDate)) {
+    const ms = parsedDate - nowMs
+    if (ms > 0) return Math.min(60_000, Math.max(1_000, Math.ceil(ms)))
+  }
+  return undefined
+}
+
 export class FeishuOpenApiError extends Error {
   readonly httpStatus: number
   readonly feishuCode?: number
   readonly feishuMsg?: string
+  readonly isRateLimited: boolean
+  readonly retryAfterMs?: number
   readonly permissionViolations: string[]
   readonly helpUrls: string[]
 
@@ -75,6 +121,8 @@ export class FeishuOpenApiError extends Error {
     httpStatus: number
     feishuCode?: number
     feishuMsg?: string
+    isRateLimited?: boolean
+    retryAfterMs?: number
     permissionViolations?: string[]
     helpUrls?: string[]
   }) {
@@ -83,6 +131,11 @@ export class FeishuOpenApiError extends Error {
     this.httpStatus = params.httpStatus
     this.feishuCode = params.feishuCode
     this.feishuMsg = params.feishuMsg
+    this.isRateLimited =
+      params.isRateLimited ??
+      (params.httpStatus === 429 ||
+        (params.feishuCode !== undefined && RATE_LIMIT_FEISHU_CODES.has(params.feishuCode)))
+    this.retryAfterMs = params.retryAfterMs
     this.permissionViolations = params.permissionViolations ?? []
     this.helpUrls = params.helpUrls ?? []
   }
@@ -282,18 +335,38 @@ export class FeishuOpenApiClient {
         signal
       }
     )
-    const body = (await res.json()) as {
+    const rawText = await res.text()
+    let body: {
       code?: number
       msg?: string
       tenant_access_token?: string
       expire?: number
+    } | null = null
+    if (rawText.trim()) {
+      try {
+        const parsed = JSON.parse(rawText) as unknown
+        if (isObject(parsed)) {
+          body = parsed as {
+            code?: number
+            msg?: string
+            tenant_access_token?: string
+            expire?: number
+          }
+        }
+      } catch {
+        // Non-JSON gateway response: preserve HTTP status & rate-limit headers.
+      }
     }
-    if (!res.ok || body.code !== 0 || !body.tenant_access_token) {
+    if (!res.ok || !body || body.code !== 0 || !body.tenant_access_token) {
+      const retryAfterMs = parseRetryAfterMs(res.headers, this.now())
+      const feishuCode = typeof body?.code === 'number' ? body.code : undefined
+      const feishuMsg = body?.msg ?? (!body && rawText.trim() ? rawText.trim().slice(0, 200) : undefined)
       throw new FeishuOpenApiError({
-        message: `Feishu tenant_access_token failed (HTTP ${res.status}, code=${body.code}): ${body.msg ?? 'unknown'}`,
+        message: `Feishu tenant_access_token failed (HTTP ${res.status}, code=${feishuCode}): ${feishuMsg ?? 'unknown'}`,
         httpStatus: res.status,
-        feishuCode: body.code,
-        feishuMsg: body.msg
+        feishuCode,
+        feishuMsg,
+        retryAfterMs
       })
     }
     this.tokenCache = {
@@ -324,11 +397,26 @@ export class FeishuOpenApiClient {
       signal: deadline
     })
 
-    const body = (await res.json()) as FeishuApiEnvelope<T> & T
-    if (!res.ok || typeof body?.code !== 'number' || body.code !== 0) {
-      if (typeof body?.code === 'number' && TOKEN_INVALID_CODES.has(body.code)) {
+    const rawText = await res.text()
+    let body: (FeishuApiEnvelope<T> & T) | null = null
+    if (rawText.trim()) {
+      try {
+        const parsed = JSON.parse(rawText) as unknown
+        if (isObject(parsed)) {
+          body = parsed as FeishuApiEnvelope<T> & T
+        }
+      } catch {
+        // Non-JSON gateway response (e.g. 429/502 HTML/text): preserve HTTP status & rate-limit headers.
+      }
+    }
+
+    if (!res.ok || !body || typeof body.code !== 'number' || body.code !== 0) {
+      const feishuCode = typeof body?.code === 'number' ? body.code : undefined
+      if (feishuCode !== undefined && TOKEN_INVALID_CODES.has(feishuCode)) {
         this.invalidateToken()
       }
+      const retryAfterMs = parseRetryAfterMs(res.headers, this.now())
+      const feishuMsg = body?.msg ?? (!body && rawText.trim() ? rawText.trim().slice(0, 200) : undefined)
       const violations = (body?.error?.permission_violations ?? [])
         .map((v) => v.subject ?? '')
         .filter((s) => s.length > 0)
@@ -336,10 +424,11 @@ export class FeishuOpenApiClient {
         .map((h) => h.url ?? '')
         .filter((u) => u.length > 0)
       throw new FeishuOpenApiError({
-        message: `Feishu API ${method} ${path} failed (HTTP ${res.status}, code=${body?.code}): ${body?.msg ?? 'unknown'}`,
+        message: `Feishu API ${method} ${path} failed (HTTP ${res.status}, code=${feishuCode}): ${feishuMsg ?? 'unknown'}`,
         httpStatus: res.status,
-        feishuCode: body?.code,
-        feishuMsg: body?.msg,
+        feishuCode,
+        feishuMsg,
+        retryAfterMs,
         permissionViolations: violations,
         helpUrls: helps
       })
