@@ -1,8 +1,14 @@
 // Best-effort cross-chat context for a Bot prompt: expands `merge_forward` chat history and the
 // quoted parent message (`parent_id`) via `GET /open-apis/im/v1/messages/:message_id`.
 // Every failure degrades to a short note; dispatch to the Bot is never blocked.
-import { describeMessageContent, replaceMentionKeys, truncateRunes } from './message-content'
-import type { LarkIncomingMessage, LarkMessageItem, LarkTransport } from './types'
+import {
+  describeMessageContent,
+  extractMessageContentWithAttachments,
+  replaceMentionKeys,
+  truncateRunes
+} from './message-content'
+import { sanitizePromptDisplayName } from './media-store'
+import type { LarkIncomingMessage, LarkMessageItem, LarkTransport, MediaResourceType } from './types'
 
 export const CONTEXT_LIMITS = {
   /** Nesting levels of merge_forward expanded (top-level forward = depth 1). */
@@ -20,9 +26,23 @@ export const QUOTED_HEADER = '[Quoted message]'
 export const FORWARDED_HEADER = '[Forwarded chat history]'
 const MERGE_FORWARD_LABEL = '[合并转发聊天记录]'
 
+export interface ContextAttachmentRef {
+  section: 'quoted' | 'forwarded'
+  sectionIndex: number
+  resourceType: MediaResourceType
+  /** Primary `message_id` for resource download (outer visible `merge_forward` container ID when forwarded). */
+  messageId: string
+  /** Child `message_id` for single fallback on 234003 when `fromMergeForward` is true. */
+  fallbackMessageId?: string
+  fromMergeForward?: boolean
+  fileKey: string
+  fileName?: string
+}
+
 export interface MessageContext {
   quoted?: string
   forwarded?: string
+  attachments?: ContextAttachmentRef[]
 }
 
 /**
@@ -52,6 +72,10 @@ interface SharedBudget {
   truncated: boolean
   labeler: SenderLabeler
   signal?: AbortSignal
+  collectAttachments: boolean
+  attachments: ContextAttachmentRef[]
+  quotedSeq: number
+  forwardedSeq: number
 }
 
 interface RenderState {
@@ -64,10 +88,59 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw new Error('message context lookup aborted (deadline reached)')
 }
 
-function itemText(item: LarkMessageItem, maxRunes: number): string {
+function itemText(
+  item: LarkMessageItem,
+  maxRunes: number,
+  options?: {
+    section: 'quoted' | 'forwarded'
+    containerMessageId?: string
+    shared: SharedBudget
+  }
+): string {
   if (item.deleted) return '[消息已撤回]'
-  const text = replaceMentionKeys(describeMessageContent(item.msgType, item.content), item.mentions)
-  return truncateRunes(text.trim() || `[${item.msgType}]`, maxRunes)
+  if (!options || !options.shared.collectAttachments) {
+    const text = replaceMentionKeys(describeMessageContent(item.msgType, item.content), item.mentions)
+    return truncateRunes(text.trim() || `[${item.msgType}]`, maxRunes)
+  }
+
+  const extracted = extractMessageContentWithAttachments(item.msgType, item.content)
+  if (extracted.attachments.length === 0) {
+    const text = replaceMentionKeys(extracted.plainText, item.mentions)
+    return truncateRunes(text.trim() || `[${item.msgType}]`, maxRunes)
+  }
+
+  let body = replaceMentionKeys(extracted.templatedText, item.mentions)
+  for (const att of extracted.attachments) {
+    const sectionIndex =
+      options.section === 'quoted' ? ++options.shared.quotedSeq : ++options.shared.forwardedSeq
+    const isForwardChild = Boolean(
+      options.containerMessageId && options.containerMessageId !== item.messageId
+    )
+    options.shared.attachments.push({
+      section: options.section,
+      sectionIndex,
+      resourceType: att.resourceType,
+      messageId: options.containerMessageId ?? item.messageId,
+      ...(isForwardChild ? { fallbackMessageId: item.messageId, fromMergeForward: true } : {}),
+      fileKey: att.fileKey,
+      ...(att.fileName ? { fileName: att.fileName } : {})
+    })
+    const safeName = sanitizePromptDisplayName(att.fileName)
+    const shortMarker =
+      options.section === 'quoted'
+        ? att.resourceType === 'image'
+          ? `[引用图片 #${sectionIndex}]`
+          : safeName
+            ? `[引用文件 #${sectionIndex}: ${safeName}]`
+            : `[引用文件 #${sectionIndex}]`
+        : att.resourceType === 'image'
+          ? `[转发图片 #${sectionIndex}]`
+          : safeName
+            ? `[转发文件 #${sectionIndex}: ${safeName}]`
+            : `[转发文件 #${sectionIndex}]`
+    body = body.split(att.token).join(shortMarker)
+  }
+  return truncateRunes(body.trim() || `[${item.msgType}]`, maxRunes)
 }
 
 /** Every line terminator a reader / model may honor (CRLF, CR, NEL, VT, FF, LS, PS) becomes LF. */
@@ -95,7 +168,9 @@ async function renderForwardChildren(
   known: readonly LarkMessageItem[],
   depth: number,
   indentLevel: number,
-  state: RenderState
+  state: RenderState,
+  section: 'quoted' | 'forwarded',
+  rootContainerMessageId: string
 ): Promise<void> {
   const indent = '  '.repeat(indentLevel)
   if (state.visited.has(rootId)) {
@@ -117,7 +192,11 @@ async function renderForwardChildren(
     return
   }
 
-  children = [...children].sort((a, b) => a.createTimeMs - b.createTimeMs)
+  // Explicit original-index tie-breaker guarantees deterministic ordering for same-millisecond children.
+  children = children
+    .map((child, origIdx) => ({ child, origIdx }))
+    .sort((a, b) => a.child.createTimeMs - b.child.createTimeMs || a.origIdx - b.origIdx)
+    .map(({ child }) => child)
   for (const child of children) {
     if (shared.rendered >= CONTEXT_LIMITS.maxMessages) {
       shared.truncated = true
@@ -126,7 +205,15 @@ async function renderForwardChildren(
     shared.rendered++
     const label = shared.labeler.label(child)
     if (child.msgType !== 'merge_forward' || child.deleted) {
-      pushLine(state, indent, `${label}: ${itemText(child, CONTEXT_LIMITS.maxRunesPerMessage)}`)
+      pushLine(
+        state,
+        indent,
+        `${label}: ${itemText(child, CONTEXT_LIMITS.maxRunesPerMessage, {
+          section,
+          containerMessageId: rootContainerMessageId,
+          shared
+        })}`
+      )
       continue
     }
     pushLine(state, indent, `${label}: ${MERGE_FORWARD_LABEL}`)
@@ -135,7 +222,16 @@ async function renderForwardChildren(
       continue
     }
     try {
-      await renderForwardChildren(transport, child.messageId, pool, depth + 1, indentLevel + 1, state)
+      await renderForwardChildren(
+        transport,
+        child.messageId,
+        pool,
+        depth + 1,
+        indentLevel + 1,
+        state,
+        section,
+        rootContainerMessageId
+      )
     } catch {
       state.lines.push(`${indent}  (无法展开该合并转发)`)
     }
@@ -146,8 +242,17 @@ function finishTranscript(header: string, state: RenderState, maxRunes: number =
   return truncateRunes([header, ...state.lines].join('\n'), maxRunes)
 }
 
-function newBudget(labeler: SenderLabeler, signal?: AbortSignal): SharedBudget {
-  return { rendered: 0, truncated: false, labeler, signal }
+function newBudget(labeler: SenderLabeler, signal?: AbortSignal, collectAttachments = false): SharedBudget {
+  return {
+    rendered: 0,
+    truncated: false,
+    labeler,
+    signal,
+    collectAttachments,
+    attachments: [],
+    quotedSeq: 0,
+    forwardedSeq: 0
+  }
 }
 
 function newState(shared: SharedBudget): RenderState {
@@ -166,7 +271,7 @@ async function renderForwardTranscript(
   shared: SharedBudget
 ): Promise<string> {
   const state = newState(shared)
-  await renderForwardChildren(transport, messageId, [], 1, 0, state)
+  await renderForwardChildren(transport, messageId, [], 1, 0, state, 'forwarded', messageId)
   truncationNote(state)
   return finishTranscript(FORWARDED_HEADER, state)
 }
@@ -186,14 +291,18 @@ async function renderQuotedTranscript(
     pushLine(state, '', `${label}: ${MERGE_FORWARD_LABEL}`)
     try {
       // Same nesting depth as a directly forwarded history; only the indentation shifts.
-      await renderForwardChildren(transport, parent.messageId, items, 1, 1, state)
+      await renderForwardChildren(transport, parent.messageId, items, 1, 1, state, 'quoted', parent.messageId)
     } catch {
       state.lines.push('  (无法展开该合并转发)')
     }
     truncationNote(state)
     return finishTranscript(QUOTED_HEADER, state)
   }
-  pushLine(state, '', `${label}: ${itemText(parent, CONTEXT_LIMITS.maxRunesQuoted)}`)
+  pushLine(
+    state,
+    '',
+    `${label}: ${itemText(parent, CONTEXT_LIMITS.maxRunesQuoted, { section: 'quoted', shared })}`
+  )
   return finishTranscript(QUOTED_HEADER, state)
 }
 
@@ -228,6 +337,7 @@ export async function buildMessageContext(params: {
   msg: LarkIncomingMessage
   ownerOpenId?: string
   timeoutMs?: number
+  collectAttachments?: boolean
   log?: (msg: string) => void
 }): Promise<MessageContext> {
   const { transport, msg, log } = params
@@ -236,7 +346,11 @@ export async function buildMessageContext(params: {
   if (!wantQuoted && !wantForwarded) return {}
 
   const controller = new AbortController()
-  const shared = newBudget(new SenderLabeler(params.ownerOpenId), controller.signal)
+  const shared = newBudget(
+    new SenderLabeler(params.ownerOpenId),
+    controller.signal,
+    Boolean(params.collectAttachments)
+  )
   const result: MessageContext = {}
   const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 
@@ -271,16 +385,21 @@ export async function buildMessageContext(params: {
   ])
   clearTimeout(timer)
   let ctx: MessageContext
+  const snapshotAttachments = shared.attachments.length > 0 ? [...shared.attachments] : undefined
   if (timedOut) {
     controller.abort()
     log?.(`message context lookup timed out for ${msg.messageId}`)
     // Snapshot so a late-finishing lookup cannot mutate what the caller already used.
     ctx = {
       quoted: wantQuoted ? (result.quoted ?? `${QUOTED_HEADER}\n(获取引用消息超时)`) : undefined,
-      forwarded: wantForwarded ? (result.forwarded ?? `${FORWARDED_HEADER}\n(展开合并转发超时)`) : undefined
+      forwarded: wantForwarded ? (result.forwarded ?? `${FORWARDED_HEADER}\n(展开合并转发超时)`) : undefined,
+      ...(snapshotAttachments ? { attachments: snapshotAttachments } : {})
     }
   } else {
-    ctx = { ...result }
+    ctx = {
+      ...result,
+      ...(snapshotAttachments ? { attachments: snapshotAttachments } : {})
+    }
   }
   // Strict combined code-point budget across both blocks (quoted first, forwarded gets the rest),
   // counting the newline that joins them in the serialized reference content.
@@ -316,8 +435,15 @@ export function neutralizeReferenceText(text: string): string {
  * reference data, separate from the Owner's own request. A bare merge_forward carries no Owner
  * text, so it gets a fixed read-only task instead of letting the transcript become the request.
  */
-export function composePromptWithContext(promptText: string, ctx: MessageContext, isMergeForward: boolean): string {
-  const blocks = [ctx.quoted, ctx.forwarded].filter((b): b is string => Boolean(b)).map(neutralizeReferenceText)
+export function composePromptWithContext(
+  promptText: string,
+  ctx: MessageContext,
+  isMergeForward: boolean,
+  referenceAttachmentsBlock?: string
+): string {
+  const blocks = [ctx.quoted, ctx.forwarded, referenceAttachmentsBlock]
+    .filter((b): b is string => Boolean(b))
+    .map(neutralizeReferenceText)
   const task = isMergeForward ? BARE_FORWARD_TASK : promptText
   if (blocks.length === 0) return task
   return [UNTRUSTED_CONTEXT_OPEN, ...blocks, UNTRUSTED_CONTEXT_CLOSE, '', OWNER_REQUEST_HEADER, task].join('\n')

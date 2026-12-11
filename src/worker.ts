@@ -31,6 +31,7 @@ import {
   type AppRegistrationResult,
   type PendingAppRegistration
 } from './lark/app-registration'
+import { MediaCacheManager, resolveMediaCacheDir } from './lark/media-store'
 import { createLarkTransport } from './lark/node-sdk-transport'
 import { FeishuOpenApiClient, parseFeishuApiError } from './lark/openapi-client'
 import type { LarkTransport, LarkTransportStatus } from './lark/types'
@@ -93,6 +94,12 @@ export interface WorkerTestOverrides {
   sessionClient?: OrcaSessionClient | null
   /** Mock fetch for FeishuOpenApiClient (panel chat listing & OpenAPI MCP tools). */
   fetchImpl?: typeof fetch
+  /** Local media cache directory (`null` disables automatic downloads; defaults to `null` under test overrides). */
+  mediaDir?: string | null
+  /** Sliding debounce window for standalone image/file burst coalescing in ms. */
+  mediaBurstDebounceMs?: number
+  /** Hard max wait for standalone image/file burst coalescing in ms. */
+  mediaBurstMaxWaitMs?: number
 }
 
 /** Pre-filled on the Feishu confirmation page; `{user}` becomes the confirming user's name. */
@@ -247,6 +254,7 @@ export class BridgeWorkerController {
   private plaintextFallbacks: Record<string, PlaintextWebhookFallback> = {}
   private callbackServer: LocalCallbackServer | null = null
   private sessionClient: OrcaSessionClient | null = null
+  private readonly mediaCache: MediaCacheManager | null
   private stopped = false
   private updatingSettingsFromPanel = false
   private dispatcher: BotDispatcher
@@ -266,6 +274,15 @@ export class BridgeWorkerController {
       overrides === null
         ? new CliOrcaSessionClient({ log: (msg) => this.orca.log(msg) })
         : (overrides.sessionClient ?? null)
+
+    const resolvedMediaDir = overrides === null ? resolveMediaCacheDir() : (overrides.mediaDir ?? null)
+    this.mediaCache = resolvedMediaDir
+      ? new MediaCacheManager({
+          mediaDir: resolvedMediaDir,
+          now: overrides?.now,
+          log: (msg) => this.orca.log(msg)
+        })
+      : null
 
     this.dispatcher =
       overrides?.createDispatcher?.(() => this.settings) ??
@@ -301,6 +318,9 @@ export class BridgeWorkerController {
       getRequestTimeoutSec: () => this.settings.requestTimeoutSec,
       isSessionReuseEnabled: () => this.getBotsConfig().global?.sessionReuseEnabled !== false,
       getSessionClient: () => this.sessionClient,
+      mediaCache: this.mediaCache,
+      mediaBurstDebounceMs: overrides?.mediaBurstDebounceMs,
+      mediaBurstMaxWaitMs: overrides?.mediaBurstMaxWaitMs,
       onSnapshotChanged: (snapshot) => {
         this.pushSnapshot(snapshot)
         void this.syncStatusBar(snapshot)
@@ -1068,6 +1088,13 @@ export class BridgeWorkerController {
     await this.hydrateAllRuntimeSecrets()
     await this.loadSetupState()
     await this.engine.initialize()
+
+    if (this.mediaCache) {
+      // Non-blocking startup sweep of expired / over-quota cached media (zero idle setInterval).
+      void this.mediaCache.cleanupCache().catch((err) => {
+        this.orca.log(`startup media cache cleanup warning: ${err instanceof Error ? err.message : String(err)}`)
+      })
+    }
 
     this.registerHandlers()
     this.registerCommands()

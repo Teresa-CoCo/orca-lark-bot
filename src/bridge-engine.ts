@@ -7,9 +7,11 @@ import {
   buildConversationKey,
   evaluateIncomingMessage,
   evaluateNotifyTarget,
+  extractBotRouteCommand,
   generatePairingCode,
   parseAllowedChatIds,
   resolveGroupThreadArbitration,
+  stripLeadingMentions,
   type NotifyTargetDecision
 } from './guard'
 import {
@@ -19,6 +21,15 @@ import {
   type BuildProgressCardParams,
   type LiveProgressSummary
 } from './lark/cards'
+import {
+  formatCurrentAttachmentsSection,
+  formatReferenceAttachmentsSection,
+  MediaCacheManager,
+  renderInlineAttachmentMarker,
+  type AttachmentDownloadTask,
+  type ResolvedAttachment
+} from './lark/media-store'
+import { extractMessageContentWithAttachments, replaceMentionKeys } from './lark/message-content'
 import { buildMessageContext, composePromptWithContext, CONTEXT_LIMITS } from './lark/message-context'
 import type { LarkIncomingMessage, LarkReplyResult, LarkTransport } from './lark/types'
 import { LiveProgressPoller } from './live-progress-poller'
@@ -49,6 +60,9 @@ import {
 const TIMEOUT_RETRY_MS = 30_000
 const DEFAULT_SESSION_RESOLVE_DELAYS_MS = [2_000, 5_000] as const
 const DEFAULT_FOLLOWUP_POLL_DELAYS_MS = [0, 1_000, 2_000] as const
+const DEFAULT_MEDIA_BURST_DEBOUNCE_MS = 1_200
+const DEFAULT_MEDIA_BURST_MAX_WAIT_MS = 4_000
+const MAX_MEDIA_BURST_MESSAGES = 16
 
 const IDLE_REGISTRATION: AppRegistrationSnapshot = { state: 'idle' }
 const UNRESOLVED_SETUP: SetupSnapshot = { pluginDir: null, mcpBridgePath: null, pluginDirSource: 'unresolved' }
@@ -110,6 +124,22 @@ export interface BridgeEngineOptions {
   allowPollWithoutTransport?: boolean
   /** Test seam for sleep inside follow-up short-poll. */
   sleep?: (ms: number) => Promise<void>
+  /** Local media cache directory (`null` or omitted disables automatic attachment downloads). */
+  mediaDir?: string | null
+  /** Optional shared MediaCacheManager (overrides `mediaDir` when provided). */
+  mediaCache?: MediaCacheManager | null
+  /** Sliding debounce window for standalone image/file burst coalescing (default 1200ms when media cache enabled, else 0). */
+  mediaBurstDebounceMs?: number
+  /** Hard max wait from first message in a media burst before flushing (default 4000ms). */
+  mediaBurstMaxWaitMs?: number
+  /** Per-file byte cap for inbound media downloads (default 20 MiB). */
+  mediaMaxFileBytes?: number
+  /** Max auto-downloaded attachments per request (default 8). */
+  mediaMaxAutoDownloads?: number
+  /** Per-file download timeout in ms (default 12000ms). */
+  mediaPerFileTimeoutMs?: number
+  /** Total batch download budget per request in ms (default 25000ms). */
+  mediaTotalBudgetMs?: number
   onSnapshotChanged?: (snapshot: BridgeSnapshot) => void
   onNotify?: (title: string, body: string) => void
   now?: () => number
@@ -171,6 +201,7 @@ export function buildFollowUpPrompt(params: {
   senderRole: 'owner' | 'member'
   senderName: string
   promptForBot: string
+  hasAttachments?: boolean
 }): string {
   const roleLabel = params.senderRole === 'member' ? 'group_member' : 'owner'
   const headerLines = [
@@ -188,6 +219,11 @@ export function buildFollowUpPrompt(params: {
     "遇到需要交给 worker 的异步/长任务，或结果会在本轮结束之后才出来时：**必须先调用** lark_bridge_complete(request_id, '已开工，完成后通知你') 回一句再结束本轮；之后任何一轮拿到结果时，调用 lark_bridge_notify(conversation_key, 结果 Markdown) 主动推送到同一个飞书会话（不需要 request_id）。",
     '若当前 Orca 会话原绑定于 Slack 等其他渠道（已被飞书接管），调用 lark_bridge_complete / lark_bridge_fail 完成飞书回传后，最终输出请仅回复 NO_REPLY，避免向原渠道重复发送。'
   ]
+  if (params.hasAttachments) {
+    headerLines.push(
+      '本次消息包含飞书图片或文件附件，请按 [飞书附件清单] 中的 #1, #2, ... 顺序调用本地 read_file / Read 工具查看，切勿混淆序号或引用来源。'
+    )
+  }
   if (params.senderRole === 'member') {
     headerLines.push(MEMBER_SAFETY_NOTICE)
   }
@@ -198,6 +234,118 @@ export function buildFollowUpPrompt(params: {
     neutralizeFollowUpFence(params.promptForBot),
     'FEISHU_USER_MESSAGE>>>'
   ].join('\n')
+}
+
+interface BurstMessageItem {
+  msg: LarkIncomingMessage
+  decision: DispatchDecision
+  arrivalSeq: number
+}
+
+interface PendingMediaBurst {
+  burstKey: string
+  bot: BotEngineConfig
+  transport: LarkTransport | null
+  accepted: {
+    record: BridgeRequestRecord
+    conv: ReturnType<typeof buildConversationKey>
+    timeoutMs: number
+    isThreadFollowUp: boolean
+    previousRequestId?: string
+    matchedBinding?: ConversationBinding
+  }
+  currentNow: number
+  firstArrivedAt: number
+  items: BurstMessageItem[]
+  debounceTimer: ReturnType<typeof setTimeout> | null
+  maxWaitTimer: ReturnType<typeof setTimeout> | null
+  joiningCount: number
+  flushDeferred: boolean
+  flushed: boolean
+  completion: Promise<IncomingResult>
+  resolveCompletion: (result: IncomingResult) => void
+  rejectCompletion: (err: unknown) => void
+}
+
+function buildMediaBurstKey(botId: string, msg: LarkIncomingMessage, targetBot: string): string {
+  const threadScope = msg.threadId
+    ? `thread:${msg.threadId}`
+    : msg.rootId
+      ? `root:${msg.rootId}`
+      : msg.parentId
+        ? `parent:${msg.parentId}`
+        : 'top'
+  return `${botId}|${msg.chatId}|${msg.senderOpenId}|${threadScope}|${targetBot.toLowerCase()}`
+}
+
+function isStandaloneMediaMessage(messageType: string): boolean {
+  return messageType === 'image' || messageType === 'file'
+}
+
+function isBurstCoalesceableFollowUp(messageType: string): boolean {
+  return messageType === 'image' || messageType === 'file' || messageType === 'text' || messageType === 'post'
+}
+
+function cleanTemplatedTextForMessage(
+  templatedText: string,
+  msg: LarkIncomingMessage,
+  bot: BotEngineConfig,
+  decision: DispatchDecision
+): string {
+  let cleaned: string
+  if (msg.chatType === 'p2p') {
+    const routeMatch = extractBotRouteCommand(templatedText, bot.routes)
+    cleaned = routeMatch.matched ? routeMatch.prompt : templatedText.trim()
+  } else {
+    const mentionedBot = Boolean(
+      bot.connection.botOpenId && msg.mentions.some((m) => m.openId === bot.connection.botOpenId)
+    )
+    if (mentionedBot && !decision.viaGroupThreadAutoReply) {
+      const routeMatch = extractBotRouteCommand(templatedText, bot.routes, { stripMentions: true })
+      cleaned = routeMatch.matched ? routeMatch.prompt : stripLeadingMentions(templatedText)
+    } else {
+      const routeMatch = extractBotRouteCommand(templatedText, bot.routes, { stripMentions: false })
+      cleaned = routeMatch.matched ? routeMatch.prompt : templatedText.trim()
+    }
+  }
+  return replaceMentionKeys(cleaned, msg.mentions).trim()
+}
+
+function buildBurstCardSummary(items: readonly BurstMessageItem[]): string {
+  let imageCount = 0
+  let fileCount = 0
+  const textParts: string[] = []
+
+  for (const { msg, decision } of items) {
+    if (msg.messageType === 'image') {
+      imageCount++
+    } else if (msg.messageType === 'file') {
+      fileCount++
+    } else if (msg.messageType === 'post') {
+      const extracted = extractMessageContentWithAttachments(msg.messageType, msg.rawContent, 'sum')
+      for (const att of extracted.attachments) {
+        if (att.resourceType === 'image') imageCount++
+        else fileCount++
+      }
+      let stripped = decision.promptText
+        .replace(/\[图片\]/g, '')
+        .replace(/\[文件(?::[^\]]*)?\]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (stripped) textParts.push(stripped)
+    } else {
+      const clean = decision.promptText.replace(/\s+/g, ' ').trim()
+      if (clean) textParts.push(clean)
+    }
+  }
+
+  const badges: string[] = []
+  if (imageCount > 0) badges.push(`${imageCount} 张图片`)
+  if (fileCount > 0) badges.push(`${fileCount} 个文件`)
+  const prefix = badges.length > 0 ? `[${badges.join(', ')}]` : ''
+  const trailing = textParts.join(' ').trim()
+  if (prefix && trailing) return `${prefix} ${trailing}`
+  return prefix || trailing || items[0]?.decision.promptText || '[附件]'
 }
 
 /** Extracts lookup anchors from an incoming Feishu message in priority order (thread -> root -> parent). */
@@ -262,9 +410,14 @@ export class BridgeEngine {
   private readonly now: () => number
   private readonly log: (msg: string) => void
   private readonly livePoller: LiveProgressPoller
+  private readonly mediaCache: MediaCacheManager | null
+  private readonly mediaBurstDebounceMs: number
+  private readonly mediaBurstMaxWaitMs: number
 
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly bgTimers = new Set<ReturnType<typeof setTimeout>>()
+  private readonly pendingMediaBursts = new Map<string, PendingMediaBurst>()
+  private burstArrivalSeq = 0
   private guardChain: Promise<unknown> = Promise.resolve()
   /** Per-request mutation queues: state transitions + card updates of one request never interleave. */
   private readonly requestChains = new Map<string, Promise<unknown>>()
@@ -305,6 +458,31 @@ export class BridgeEngine {
     this.onNotify = options.onNotify
     this.now = options.now ?? (() => Date.now())
     this.log = options.log ?? (() => undefined)
+    if (options.mediaCache !== undefined) {
+      this.mediaCache = options.mediaCache
+    } else if (typeof options.mediaDir === 'string' && options.mediaDir.trim().length > 0) {
+      this.mediaCache = new MediaCacheManager({
+        mediaDir: options.mediaDir,
+        maxFileBytes: options.mediaMaxFileBytes,
+        maxAutoDownloads: options.mediaMaxAutoDownloads,
+        perFileTimeoutMs: options.mediaPerFileTimeoutMs,
+        totalBudgetMs: options.mediaTotalBudgetMs,
+        now: this.now,
+        log: this.log
+      })
+    } else {
+      this.mediaCache = null
+    }
+    this.mediaBurstDebounceMs =
+      options.mediaBurstDebounceMs !== undefined
+        ? Math.max(0, options.mediaBurstDebounceMs)
+        : this.mediaCache
+          ? DEFAULT_MEDIA_BURST_DEBOUNCE_MS
+          : 0
+    this.mediaBurstMaxWaitMs = Math.max(
+      this.mediaBurstDebounceMs,
+      options.mediaBurstMaxWaitMs ?? DEFAULT_MEDIA_BURST_MAX_WAIT_MS
+    )
     this.livePoller = new LiveProgressPoller({
       pollIntervalMs: options.livePollIntervalMs,
       minPatchIntervalMs: options.liveMinPatchIntervalMs,
@@ -367,6 +545,11 @@ export class BridgeEngine {
   /** Test seam verifying zero-idle timer discipline. */
   hasPendingLivePollTimer(): boolean {
     return this.livePoller.hasPendingTimer()
+  }
+
+  /** Test seam verifying all media-burst timers are cleared on flush / dispose. */
+  hasPendingMediaBursts(): boolean {
+    return this.pendingMediaBursts.size > 0
   }
 
   /** Resolves a BotEngineConfig for `feishuBotId`, synthesizing one from v1 single-bot getters when needed. */
@@ -442,6 +625,20 @@ export class BridgeEngine {
   dispose(): void {
     this.disposed = true
     this.livePoller.dispose()
+    for (const burst of this.pendingMediaBursts.values()) {
+      if (burst.debounceTimer) clearTimeout(burst.debounceTimer)
+      if (burst.maxWaitTimer) clearTimeout(burst.maxWaitTimer)
+      burst.debounceTimer = null
+      burst.maxWaitTimer = null
+      burst.flushed = true
+      this.preparingRequestIds.delete(burst.accepted.record.requestId)
+      burst.resolveCompletion({
+        handled: false,
+        reason: 'disposed',
+        requestId: burst.accepted.record.requestId
+      })
+    }
+    this.pendingMediaBursts.clear()
     for (const timer of this.timers.values()) {
       clearTimeout(timer)
     }
@@ -756,6 +953,65 @@ export class BridgeEngine {
           await this.store.saveOwnerState(decision.autoPairedOwnerState, feishuBotId)
         }
         const effectiveOwner = decision.autoPairedOwnerState ?? ownerState
+
+        // Standalone image/file burst coalescing: if a compatible pending burst exists for this
+        // exact (bot, chat, sender, threadScope, targetBot), attach as a Follower inside
+        // serializeGuard (zero duplicate request records, zero DM session splitting).
+        const burstEnabled = this.mediaBurstDebounceMs > 0
+        const burstKey = burstEnabled ? buildMediaBurstKey(bot.id, msg, decision.targetBot) : ''
+        const existingBurst = burstEnabled ? this.pendingMediaBursts.get(burstKey) : undefined
+        if (
+          existingBurst &&
+          !existingBurst.flushed &&
+          isBurstCoalesceableFollowUp(msg.messageType) &&
+          existingBurst.items.length < MAX_MEDIA_BURST_MESSAGES
+        ) {
+          existingBurst.joiningCount++
+          let flushImmediately = false
+          try {
+            // Durably claim follower message_id (throwing on storage error lets Feishu redeliver).
+            await this.store.claimMessageId(msg.messageId, currentNow, feishuBotId)
+            // Merge follower message anchor into the Leader's ConversationBinding so quoting any
+            // image/file inside the burst resolves to the exact same session.
+            const leaderConvKey = existingBurst.accepted.conv.conversationKey
+            const curBinding = this.store.getBinding(leaderConvKey)
+            if (curBinding) {
+              const followerAnchors = collectBindingAnchors(curBinding.anchorKeys, [
+                `msg:${msg.messageId}`,
+                !msg.rootId ? `root:${msg.messageId}` : undefined
+              ])
+              await this.store
+                .upsertBinding({
+                  ...curBinding,
+                  anchorKeys: followerAnchors,
+                  updatedAt: Math.max(curBinding.updatedAt, currentNow)
+                })
+                .catch((err) =>
+                  this.log(`follower binding anchor merge failed for ${msg.messageId}: ${errText(err)}`)
+                )
+            }
+            existingBurst.items.push({ msg, decision, arrivalSeq: ++this.burstArrivalSeq })
+            const isTextOrPost = msg.messageType === 'text' || msg.messageType === 'post'
+            if (isTextOrPost || existingBurst.items.length >= MAX_MEDIA_BURST_MESSAGES) {
+              flushImmediately = true
+            } else {
+              this.scheduleBurstDebounce(existingBurst)
+            }
+          } finally {
+            existingBurst.joiningCount--
+            if ((flushImmediately || existingBurst.flushDeferred) && existingBurst.joiningCount === 0 && !existingBurst.flushed) {
+              flushImmediately = true
+            }
+          }
+          return {
+            decision,
+            ownerState: effectiveOwner,
+            claimed: true,
+            joinedBurst: existingBurst,
+            flushBurstKey: flushImmediately ? burstKey : undefined
+          }
+        }
+
         // Look up an existing topic binding matching this message's anchors and resolved targetBot.
         const matchedBinding =
           ownArbitrationBinding && ownArbitrationBinding.targetBot.toLowerCase() === decision.targetBot.toLowerCase()
@@ -842,6 +1098,37 @@ export class BridgeEngine {
           })
           .catch((err) => this.log(`binding update failed for ${accepted.record.requestId}: ${errText(err)}`))
 
+        // Standalone image/file opens a short debounce burst window so multi-selected photos/files
+        // and an immediately following caption coalesce into one ordered turn & one Orca session.
+        if (burstEnabled && isStandaloneMediaMessage(msg.messageType)) {
+          let resolveCompletion!: (result: IncomingResult) => void
+          let rejectCompletion!: (err: unknown) => void
+          const completion = new Promise<IncomingResult>((resolve, reject) => {
+            resolveCompletion = resolve
+            rejectCompletion = reject
+          })
+          const burst: PendingMediaBurst = {
+            burstKey,
+            bot,
+            transport,
+            accepted,
+            currentNow,
+            firstArrivedAt: Date.now(),
+            items: [{ msg, decision, arrivalSeq: ++this.burstArrivalSeq }],
+            debounceTimer: null,
+            maxWaitTimer: null,
+            joiningCount: 0,
+            flushDeferred: false,
+            flushed: false,
+            completion,
+            resolveCompletion,
+            rejectCompletion
+          }
+          this.pendingMediaBursts.set(burstKey, burst)
+          this.scheduleBurstTimers(burst)
+          return { decision, ownerState: effectiveOwner, claimed: true, accepted, createdBurst: burst }
+        }
+
         return { decision, ownerState: effectiveOwner, claimed: true, accepted }
       }
       // Claim first, owner state second: if the owner write fails the claim is rolled back, so
@@ -921,14 +1208,25 @@ export class BridgeEngine {
       }
     }
 
+    if (gate.joinedBurst) {
+      if (gate.flushBurstKey) {
+        this.flushMediaBurst(gate.flushBurstKey)
+      }
+      return { completion: gate.joinedBurst.completion }
+    }
+
+    if (gate.createdBurst) {
+      this.emitSnapshot()
+      return { completion: gate.createdBurst.completion }
+    }
+
     // Authorized request: its record and binding were durably accepted inside the guard step above.
     const { record, conv, timeoutMs, isThreadFollowUp, previousRequestId } = gate.accepted!
     const { requestId } = record
     this.emitSnapshot()
 
     const completion = this.prepareAndDispatch({
-      msg,
-      decision,
+      items: [{ msg, decision, arrivalSeq: ++this.burstArrivalSeq }],
       bot,
       record,
       transport,
@@ -939,6 +1237,82 @@ export class BridgeEngine {
       currentNow
     }).finally(() => this.preparingRequestIds.delete(requestId))
     return { completion }
+  }
+
+  private scheduleBurstTimers(burst: PendingMediaBurst): void {
+    this.scheduleBurstDebounce(burst)
+    if (burst.maxWaitTimer) clearTimeout(burst.maxWaitTimer)
+    const maxTimer = setTimeout(() => {
+      burst.maxWaitTimer = null
+      this.flushMediaBurst(burst.burstKey)
+    }, this.mediaBurstMaxWaitMs)
+    const maybeUnref = maxTimer as unknown as { unref?: () => void }
+    maybeUnref.unref?.()
+    burst.maxWaitTimer = maxTimer
+  }
+
+  private scheduleBurstDebounce(burst: PendingMediaBurst): void {
+    if (burst.debounceTimer) clearTimeout(burst.debounceTimer)
+    const elapsed = Math.max(0, Date.now() - burst.firstArrivedAt)
+    const remaining = Math.max(1, this.mediaBurstMaxWaitMs - elapsed)
+    const delay = Math.min(this.mediaBurstDebounceMs, remaining)
+    const timer = setTimeout(() => {
+      burst.debounceTimer = null
+      this.flushMediaBurst(burst.burstKey)
+    }, delay)
+    const maybeUnref = timer as unknown as { unref?: () => void }
+    maybeUnref.unref?.()
+    burst.debounceTimer = timer
+  }
+
+  private flushMediaBurst(burstKey: string): void {
+    const burst = this.pendingMediaBursts.get(burstKey)
+    if (!burst || burst.flushed) return
+    if (burst.joiningCount > 0) {
+      burst.flushDeferred = true
+      return
+    }
+    burst.flushed = true
+    if (burst.debounceTimer) {
+      clearTimeout(burst.debounceTimer)
+      burst.debounceTimer = null
+    }
+    if (burst.maxWaitTimer) {
+      clearTimeout(burst.maxWaitTimer)
+      burst.maxWaitTimer = null
+    }
+    this.pendingMediaBursts.delete(burstKey)
+
+    if (this.disposed) {
+      this.preparingRequestIds.delete(burst.accepted.record.requestId)
+      burst.resolveCompletion({
+        handled: false,
+        reason: 'disposed',
+        requestId: burst.accepted.record.requestId
+      })
+      return
+    }
+
+    // Deterministic ordering: Feishu message createTimeMs asc, tie-broken by local arrival sequence.
+    const sortedItems = [...burst.items].sort(
+      (a, b) => a.msg.createTimeMs - b.msg.createTimeMs || a.arrivalSeq - b.arrivalSeq
+    )
+    const { record, conv, timeoutMs, isThreadFollowUp, previousRequestId } = burst.accepted
+    const { requestId } = record
+
+    this.prepareAndDispatch({
+      items: sortedItems,
+      bot: burst.bot,
+      record,
+      transport: burst.transport,
+      timeoutMs,
+      conv,
+      isThreadFollowUp,
+      previousRequestId,
+      currentNow: burst.currentNow
+    })
+      .finally(() => this.preparingRequestIds.delete(requestId))
+      .then(burst.resolveCompletion, burst.rejectCompletion)
   }
 
   /** Builds the initial `received` record (opaque request_id) for an authorized request. */
@@ -1006,7 +1380,11 @@ export class BridgeEngine {
       updatedAt: currentNow,
       // Provisional (crash recovery only) until dispatch resets it to `dispatchedAt + timeoutMs`.
       // While this process prepares the request it is in `preparingRequestIds` and cannot time out.
-      deadlineAt: currentNow + CONTEXT_LIMITS.timeoutMs + timeoutMs
+      deadlineAt:
+        currentNow +
+        CONTEXT_LIMITS.timeoutMs +
+        (this.mediaCache ? this.mediaCache.totalBudgetMs : 0) +
+        timeoutMs
     }
     return {
       record,
@@ -1018,10 +1396,9 @@ export class BridgeEngine {
     }
   }
 
-  /** Phase 2 of an accepted request: Feishu acknowledgement, context lookup, Bot dispatch / session reuse. */
+  /** Phase 2 of an accepted request: Feishu acknowledgement, context lookup, ordered media download, Bot dispatch. */
   private async prepareAndDispatch(input: {
-    msg: LarkIncomingMessage
-    decision: DispatchDecision
+    items: readonly BurstMessageItem[]
     bot: BotEngineConfig
     record: BridgeRequestRecord
     transport: LarkTransport | null
@@ -1031,144 +1408,314 @@ export class BridgeEngine {
     previousRequestId?: string
     currentNow: number
   }): Promise<IncomingResult> {
-    const { msg, decision, bot, record, transport, timeoutMs, conv, isThreadFollowUp, previousRequestId, currentNow } = input
+    const { items, bot, transport, timeoutMs, conv, isThreadFollowUp, previousRequestId, currentNow } = input
+    let record = input.record
     const { requestId, targetBot, ownerDm } = record
+    // Primary message for card reply & metadata: Leader message (or single item).
+    const leaderItem = items.find((it) => it.msg.messageId === record.messageId) ?? items[0]
+    const msg = leaderItem.msg
+    const decision = leaderItem.decision
 
-    // Feishu acknowledgement. In-place: OnIt reaction + progress card replied to the message
-    // (`reply_in_thread` w/ fallback). Owner-DM: progress card in the Owner's private chat only,
-    // with no reaction, so the group sees nothing. Runs in the request queue and only while the
-    // request is unsettled, so no "received" card can follow a terminal card.
-    let promptForBot = decision.promptText
-    if (transport) {
-      await this.withRequestLock(requestId, async () => {
-        if (this.isSettled(requestId)) return
-        const card = this.buildCard(record, { stage: 'received' }, bot.domain)
-        try {
-          if (ownerDm) {
-            const sent = await this.sendOwnerDmCard(transport, ownerDm, card, requestId)
-            await this.store.updateRequest(requestId, (cur) => ({
-              ...cur,
-              progressMessageId: sent.messageId || cur.progressMessageId,
-              updatedAt: this.now()
-            }))
-          } else {
-            const reactionId = await transport.addReaction(msg.messageId, 'OnIt')
-            const reply = await transport.replyCard({
-              messageId: msg.messageId,
-              card,
-              replyInThread: decision.replyInThreadPreferred,
-              uuid: requestId
-            })
-            await this.store.updateRequest(requestId, (cur) => ({
-              ...cur,
-              reactionId: reactionId ?? cur.reactionId,
-              progressMessageId: reply.messageId || cur.progressMessageId,
-              rootId: reply.rootId ?? cur.rootId,
-              threadId: reply.threadId ?? cur.threadId,
-              repliedInThread: reply.repliedInThread,
-              updatedAt: this.now()
-            }))
-            // Write back reply anchors (card message_id, root_id, thread_id) and botMessageIds so
-            // subsequent thread replies or card quotes resolve deterministically to this bot.
-            await this.recordOutboundReplyAnchors(conv.conversationKey, reply, {
-              fallbackRootId: msg.rootId ?? msg.messageId,
-              logLabel: `binding reply-anchor writeback for ${requestId}`
-            })
-          }
-        } catch (err) {
-          this.log(`failed sending initial Feishu card for ${requestId}: ${errText(err)}`)
+    // Layer 3: Reserve an ordered per-conversation dispatch ticket SYNCHRONOUSLY before the first
+    // await. Downloads and context lookups still run concurrently, while handoff strictly waits for
+    // earlier turns in the same conversation so a slow download can never be overtaken by a fast turn.
+    const ticket = this.reserveConversationDispatchTicket(conv.conversationKey)
+
+    try {
+      // Multi-message burst: update the request summary for the Feishu progress card & panel stream
+      // (pure human summary — NEVER contains local filesystem paths).
+      if (items.length > 1) {
+        const burstSummary = buildBurstCardSummary(items)
+        const updatedRecord = await this.store
+          .updateRequest(requestId, (cur) => ({
+            ...cur,
+            promptText: burstSummary,
+            rawText: items.map((it) => it.msg.text).join('\n'),
+            updatedAt: this.now()
+          }))
+          .catch(() => undefined)
+        if (updatedRecord) {
+          record = updatedRecord
+        } else {
+          record = { ...record, promptText: burstSummary }
         }
-      })
+      }
 
-      // Best-effort quoted-parent / merge_forward context (bounded; never blocks dispatch).
-      const context = await buildMessageContext({
-        transport,
-        msg,
-        ownerOpenId: this.store.getOwnerState(bot.id).ownerOpenId,
-        log: this.log
-      })
-      promptForBot = composePromptWithContext(decision.promptText, context, msg.messageType === 'merge_forward')
-    }
+      // Feishu acknowledgement. In-place: OnIt reaction + progress card replied to the message
+      // (`reply_in_thread` w/ fallback). Owner-DM: progress card in the Owner's private chat only,
+      // with no reaction, so the group sees nothing. Runs in the request queue and only while the
+      // request is unsettled, so no "received" card can follow a terminal card.
+      let promptForBot = decision.promptText
+      let hasAttachments = false
 
-    // Never wake the Bot for a request that was settled meanwhile. Checked in the request queue,
-    // so a terminal transition queued before this point has fully committed.
-    if (await this.withRequestLock(requestId, async () => this.isSettled(requestId))) {
-      return { handled: true, reason: 'already_settled', requestId }
-    }
+      if (transport) {
+        await this.withRequestLock(requestId, async () => {
+          if (this.isSettled(requestId)) return
+          const card = this.buildCard(record, { stage: 'received' }, bot.domain)
+          try {
+            if (ownerDm) {
+              const sent = await this.sendOwnerDmCard(transport, ownerDm, card, requestId)
+              await this.store.updateRequest(requestId, (cur) => ({
+                ...cur,
+                progressMessageId: sent.messageId || cur.progressMessageId,
+                updatedAt: this.now()
+              }))
+            } else {
+              const reactionId = await transport.addReaction(msg.messageId, 'OnIt')
+              const reply = await transport.replyCard({
+                messageId: msg.messageId,
+                card,
+                replyInThread: decision.replyInThreadPreferred,
+                uuid: requestId
+              })
+              await this.store.updateRequest(requestId, (cur) => ({
+                ...cur,
+                reactionId: reactionId ?? cur.reactionId,
+                progressMessageId: reply.messageId || cur.progressMessageId,
+                rootId: reply.rootId ?? cur.rootId,
+                threadId: reply.threadId ?? cur.threadId,
+                repliedInThread: reply.repliedInThread,
+                updatedAt: this.now()
+              }))
+              // Write back reply anchors (card message_id, root_id, thread_id) and botMessageIds so
+              // subsequent thread replies or card quotes resolve deterministically to this bot.
+              await this.recordOutboundReplyAnchors(conv.conversationKey, reply, {
+                fallbackRootId: msg.rootId ?? msg.messageId,
+                logLabel: `binding reply-anchor writeback for ${requestId}`
+              })
+            }
+          } catch (err) {
+            this.log(`failed sending initial Feishu card for ${requestId}: ${errText(err)}`)
+          }
+        })
 
-    // Per-conversation serial dispatch lock: serializes session lookup + dispatch handoff for rapid
-    // back-to-back messages in the same thread, without waiting for the Bot to finish answering.
-    const handoff = await this.withConversationDispatchLock(conv.conversationKey, async () => {
-      return this.dispatchWithOptionalSessionReuse({
+        // Best-effort quoted-parent / merge_forward context (bounded; never blocks dispatch).
+        const context = await buildMessageContext({
+          transport,
+          msg,
+          ownerOpenId: this.store.getOwnerState(bot.id).ownerOpenId,
+          collectAttachments: Boolean(this.mediaCache),
+          log: this.log
+        })
+
+        // Extract current-message attachments in strict deterministic order across sorted burst items.
+        const currentTasks: AttachmentDownloadTask[] = []
+        const itemDrafts: Array<{
+          cleanedText: string
+          tokens: string[]
+        }> = []
+
+        if (this.mediaCache) {
+          let currentSeq = 0
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i]
+            const extracted = extractMessageContentWithAttachments(
+              item.msg.messageType,
+              item.msg.rawContent,
+              `m${i}`
+            )
+            if (extracted.attachments.length === 0) {
+              itemDrafts.push({ cleanedText: item.decision.promptText, tokens: [] })
+              continue
+            }
+            const cleaned = cleanTemplatedTextForMessage(
+              extracted.templatedText,
+              item.msg,
+              bot,
+              item.decision
+            )
+            const tokens: string[] = []
+            for (const att of extracted.attachments) {
+              const sectionIndex = ++currentSeq
+              tokens.push(att.token)
+              currentTasks.push({
+                section: 'current',
+                sectionIndex,
+                token: att.token,
+                resourceType: att.resourceType,
+                messageId: item.msg.messageId,
+                fileKey: att.fileKey,
+                fileName: att.fileName
+              })
+            }
+            itemDrafts.push({ cleanedText: cleaned, tokens })
+          }
+        }
+
+        const contextTasks: AttachmentDownloadTask[] = (context.attachments ?? []).map((att) => ({
+          section: att.section,
+          sectionIndex: att.sectionIndex,
+          resourceType: att.resourceType,
+          messageId: att.messageId,
+          fallbackMessageId: att.fallbackMessageId,
+          fromMergeForward: att.fromMergeForward,
+          fileKey: att.fileKey,
+          fileName: att.fileName
+        }))
+
+        const allTasks = [...currentTasks, ...contextTasks]
+        if (this.mediaCache && allTasks.length > 0) {
+          const resolved = await this.mediaCache.downloadBatchForRequest({
+            requestId,
+            transport,
+            tasks: allTasks,
+            domain: bot.domain,
+            appId: bot.appId,
+            botId: bot.id
+          })
+          hasAttachments = resolved.length > 0
+
+          const byToken = new Map<string, ResolvedAttachment>()
+          const currentResolved: ResolvedAttachment[] = []
+          const refResolved: ResolvedAttachment[] = []
+          for (const att of resolved) {
+            if (att.token) byToken.set(att.token, att)
+            if (att.section === 'current') currentResolved.push(att)
+            else refResolved.push(att)
+          }
+
+          // Check whether user supplied any non-attachment text across the burst.
+          let hasUserProse = false
+          for (const draft of itemDrafts) {
+            let prose = draft.cleanedText
+            for (const tok of draft.tokens) {
+              prose = prose.split(tok).join('')
+            }
+            if (prose.trim().length > 0) {
+              hasUserProse = true
+              break
+            }
+          }
+
+          const renderedParts: string[] = []
+          for (const draft of itemDrafts) {
+            let text = draft.cleanedText
+            for (const tok of draft.tokens) {
+              const att = byToken.get(tok)
+              if (att) {
+                text = text
+                  .split(tok)
+                  .join(renderInlineAttachmentMarker(att, this.mediaCache.maxAutoDownloads))
+              }
+            }
+            if (text.trim()) renderedParts.push(text.trim())
+          }
+
+          let currentBody = renderedParts.join('\n')
+          if (!hasUserProse && currentResolved.length > 0) {
+            currentBody = `用户发送了以下 ${currentResolved.length} 个飞书附件（未附带额外文字说明，请按顺序查看内容并回应用户）：\n${currentBody}`
+          }
+
+          const referenceAttachmentsBlock = formatReferenceAttachmentsSection(refResolved)
+          const currentAttachmentsBlock = formatCurrentAttachmentsSection(
+            currentResolved,
+            refResolved.length > 0
+          )
+          const isBareForward = items.length === 1 && msg.messageType === 'merge_forward'
+          const composedBase = composePromptWithContext(
+            currentBody,
+            context,
+            isBareForward,
+            referenceAttachmentsBlock
+          )
+          promptForBot = currentAttachmentsBlock
+            ? `${composedBase}\n\n${currentAttachmentsBlock}`
+            : composedBase
+        } else {
+          const baseText =
+            items.length > 1
+              ? items.map((it) => it.decision.promptText).filter(Boolean).join('\n')
+              : decision.promptText
+          promptForBot = composePromptWithContext(
+            baseText,
+            context,
+            items.length === 1 && msg.messageType === 'merge_forward'
+          )
+        }
+      }
+
+      // Never wake the Bot for a request that was settled meanwhile. Checked in the request queue,
+      // so a terminal transition queued before this point has fully committed.
+      if (await this.withRequestLock(requestId, async () => this.isSettled(requestId))) {
+        return { handled: true, reason: 'already_settled', requestId }
+      }
+
+      // Wait for all earlier turns in this same conversation to finish handing off before we hand off.
+      await ticket.waitForTurn()
+      const handoff = await this.dispatchWithOptionalSessionReuse({
         msg,
         decision,
         bot,
         record,
         convKey: conv.conversationKey,
         promptForBot,
+        hasAttachments,
         isThreadFollowUp,
         previousRequestId,
         currentNow
       })
-    })
+      ticket.release()
 
-    if (!handoff.accepted) {
-      await this.transitionTerminal(requestId, 'failed', () => ({
-        errorMessage: handoff.error ?? 'Dispatch to Orca Bot failed'
-      }))
-      return { handled: true, reason: 'dispatch_failed', requestId }
-    }
-
-    // The Bot's response window starts when it has the request, not when the event arrived
-    // (context lookups and webhook retries must not eat into it). A callback that already
-    // settled the request during `dispatch()` is never regressed back to `dispatched`.
-    const dispatchedAt = this.now()
-    await this.withRequestLock(requestId, async () => {
-      const current = this.store.getRequest(requestId)
-      if (!current || current.outcome || current.status === 'posted') return
-      // An early progress callback may already have moved it to `dispatched` and patched its
-      // card: still start the response window, but keep that newer progress card.
-      const wasReceived = current.status === 'received'
-      const updated = await this.store.updateRequest(requestId, (cur) => ({
-        ...cur,
-        status: 'dispatched',
-        orcaChatId: handoff.reusedOrcaChatId ?? cur.orcaChatId,
-        sessionReused: handoff.sessionReused ? true : cur.sessionReused,
-        dispatchedAt,
-        deadlineAt: dispatchedAt + timeoutMs,
-        updatedAt: dispatchedAt
-      }))
-      this.scheduleTimeout(requestId, timeoutMs)
-      // Dispatch is committed and its response timer armed: preparation is over. Releasing the
-      // guard before the cosmetic PATCH below means a timer firing meanwhile queues behind this
-      // lock and settles the request, instead of being swallowed as "still preparing".
-      this.preparingRequestIds.delete(requestId)
-      this.livePoller.ensureRunning()
-      if (wasReceived && updated?.progressMessageId && transport) {
-        const workingCard = this.buildCard(
-          updated,
-          {
-            stage: 'processing',
-            progressHistory: [
-              {
-                at: dispatchedAt,
-                stage: '已派发',
-                text: handoff.sessionReused
-                  ? `已继续原 ${targetBot} 会话，等待执行进展…`
-                  : `已唤醒 ${targetBot}，等待执行进展…`
-              }
-            ]
-          },
-          bot.domain
-        )
-        await transport.patchCard(updated.progressMessageId, workingCard).catch((err) => {
-          this.log(`patch processing card failed for ${requestId}: ${errText(err)}`)
-        })
+      if (!handoff.accepted) {
+        await this.transitionTerminal(requestId, 'failed', () => ({
+          errorMessage: handoff.error ?? 'Dispatch to Orca Bot failed'
+        }))
+        return { handled: true, reason: 'dispatch_failed', requestId }
       }
-    })
 
-    this.emitSnapshot()
-    return { handled: true, reason: 'dispatched', requestId }
+      // The Bot's response window starts when it has the request, not when the event arrived
+      // (context lookups and webhook retries must not eat into it). A callback that already
+      // settled the request during `dispatch()` is never regressed back to `dispatched`.
+      const dispatchedAt = this.now()
+      await this.withRequestLock(requestId, async () => {
+        const current = this.store.getRequest(requestId)
+        if (!current || current.outcome || current.status === 'posted') return
+        // An early progress callback may already have moved it to `dispatched` and patched its
+        // card: still start the response window, but keep that newer progress card.
+        const wasReceived = current.status === 'received'
+        const updated = await this.store.updateRequest(requestId, (cur) => ({
+          ...cur,
+          status: 'dispatched',
+          orcaChatId: handoff.reusedOrcaChatId ?? cur.orcaChatId,
+          sessionReused: handoff.sessionReused ? true : cur.sessionReused,
+          dispatchedAt,
+          deadlineAt: dispatchedAt + timeoutMs,
+          updatedAt: dispatchedAt
+        }))
+        this.scheduleTimeout(requestId, timeoutMs)
+        // Dispatch is committed and its response timer armed: preparation is over. Releasing the
+        // guard before the cosmetic PATCH below means a timer firing meanwhile queues behind this
+        // lock and settles the request, instead of being swallowed as "still preparing".
+        this.preparingRequestIds.delete(requestId)
+        this.livePoller.ensureRunning()
+        if (wasReceived && updated?.progressMessageId && transport) {
+          const workingCard = this.buildCard(
+            updated,
+            {
+              stage: 'processing',
+              progressHistory: [
+                {
+                  at: dispatchedAt,
+                  stage: '已派发',
+                  text: handoff.sessionReused
+                    ? `已继续原 ${targetBot} 会话，等待执行进展…`
+                    : `已唤醒 ${targetBot}，等待执行进展…`
+                }
+              ]
+            },
+            bot.domain
+          )
+          await transport.patchCard(updated.progressMessageId, workingCard).catch((err) => {
+            this.log(`patch processing card failed for ${requestId}: ${errText(err)}`)
+          })
+        }
+      })
+
+      this.emitSnapshot()
+      return { handled: true, reason: 'dispatched', requestId }
+    } finally {
+      ticket.release()
+    }
   }
 
   /**
@@ -1182,11 +1729,23 @@ export class BridgeEngine {
     record: BridgeRequestRecord
     convKey: string
     promptForBot: string
+    hasAttachments?: boolean
     isThreadFollowUp: boolean
     previousRequestId?: string
     currentNow: number
   }): Promise<{ accepted: boolean; error?: string; reusedOrcaChatId?: string; sessionReused?: boolean }> {
-    const { msg, decision, bot, record, convKey, promptForBot, isThreadFollowUp, previousRequestId, currentNow } = params
+    const {
+      msg,
+      decision,
+      bot,
+      record,
+      convKey,
+      promptForBot,
+      hasAttachments,
+      isThreadFollowUp,
+      previousRequestId,
+      currentNow
+    } = params
     const sessionClient = this.isSessionReuseEnabled() ? this.getSessionClient() : null
     const senderRole = record.senderRole ?? 'owner'
     const senderName = record.senderName || (senderRole === 'member' ? 'Group Member' : 'Owner')
@@ -1236,7 +1795,8 @@ export class BridgeEngine {
             chatType: msg.chatType,
             senderRole,
             senderName,
-            promptForBot
+            promptForBot,
+            hasAttachments
           })
           const sent = await sessionClient
             .sendToChat({ chatSessionId: chatId, text: followUpText })
@@ -2274,21 +2834,35 @@ export class BridgeEngine {
     return run
   }
 
-  /** Runs `fn` after every previously queued dispatch handoff of the same conversation. */
-  private withConversationDispatchLock<T>(conversationKey: string, fn: () => Promise<T>): Promise<T> {
+  /**
+   * Reserves an ordered per-conversation dispatch ticket synchronously before async preparation
+   * (card send / context lookup / media download), so handoff order always matches acceptance order.
+   */
+  private reserveConversationDispatchTicket(conversationKey: string): {
+    waitForTurn: () => Promise<void>
+    release: () => void
+  } {
     const prev = this.conversationDispatchChains.get(conversationKey) ?? Promise.resolve()
-    const run = prev.then(fn, fn)
-    const tail = run.then(
-      () => undefined,
-      () => undefined
-    )
-    this.conversationDispatchChains.set(conversationKey, tail)
-    void tail.then(() => {
-      if (this.conversationDispatchChains.get(conversationKey) === tail) {
+    let releaseTurn!: () => void
+    const myTurn = new Promise<void>((resolve) => {
+      releaseTurn = resolve
+    })
+    this.conversationDispatchChains.set(conversationKey, myTurn)
+    let released = false
+    const release = (): void => {
+      if (released) return
+      released = true
+      releaseTurn()
+      if (this.conversationDispatchChains.get(conversationKey) === myTurn) {
         this.conversationDispatchChains.delete(conversationKey)
       }
-    })
-    return run
+    }
+    return {
+      waitForTurn: async () => {
+        await prev
+      },
+      release
+    }
   }
 
   /** Runs `fn` after every previously queued guard step (atomic read-modify-write of owner state). */
