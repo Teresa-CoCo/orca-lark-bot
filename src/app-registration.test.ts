@@ -1,5 +1,6 @@
 import { gunzipSync } from 'node:zlib'
 import { assert, test } from 'orca/testing'
+import { ALL_EXTENDED_SCOPE_LIST } from './setup-guide'
 import { EXTENDED_API_TENANT_SCOPES } from './bot/mcp-tools'
 import {
   AppRegistrationClient,
@@ -240,7 +241,7 @@ test('prefill link targets the created app and carries only the scope/event sect
   })
 })
 
-test('MINIMAL_TENANT_SCOPES stays 5 items, buildGroupMsgScopeUrl carries im:message.group_msg, and extendedScopesUrl merges all 10 scopes', () => {
+test('MINIMAL_TENANT_SCOPES stays 5 items, buildGroupMsgScopeUrl carries im:message.group_msg, and extendedScopesUrl merges all 11 scopes', () => {
   assert.equal(MINIMAL_TENANT_SCOPES.length, 5)
   assert.equal(MINIMAL_TENANT_SCOPES.includes(GROUP_MSG_TENANT_SCOPE), false)
 
@@ -252,7 +253,9 @@ test('MINIMAL_TENANT_SCOPES stays 5 items, buildGroupMsgScopeUrl carries im:mess
   })
 
   const allExtended = [...EXTENDED_API_TENANT_SCOPES, GROUP_MSG_TENANT_SCOPE]
-  assert.equal(allExtended.length, 10)
+  assert.equal(allExtended.length, 11)
+  assert.deepEqual(ALL_EXTENDED_SCOPE_LIST, allExtended)
+  assert.ok(allExtended.includes('im:message:readonly'))
   assert.ok(allExtended.includes('im:resource'))
   assert.ok(allExtended.includes('contact:contact.base:readonly'))
   assert.ok(allExtended.includes('contact:department.base:readonly'))

@@ -209,7 +209,7 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
 
     assert.equal(responses.length, 5)
     const toolsList = responses.find((r) => r.id === 2)?.result as { tools: Array<{ name: string }> }
-    assert.equal(toolsList.tools.length, 20)
+    assert.equal(toolsList.tools.length, 21)
     assert.deepEqual(
       toolsList.tools.map((t) => t.name),
       [
@@ -227,6 +227,7 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
         'lark_message_send',
         'lark_message_reply',
         'lark_file_send',
+        'lark_message_resource_get',
         'lark_user_batch_get_id',
         'lark_user_get',
         'lark_contact_list_departments',

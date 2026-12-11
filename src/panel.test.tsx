@@ -535,7 +535,7 @@ test('setup commands quote paths with spaces and quotes so both the shell and Or
   )
 })
 
-test('panel renders thread auto-reply Switch, both one-click scope links, and 20 MCP tools without errors', async () => {
+test('panel renders thread auto-reply Switch, both one-click scope links, and 21 MCP tools without errors', async () => {
   const botPatches: unknown[] = []
   let state = makeSnapshot(
     {},
@@ -574,11 +574,11 @@ test('panel renders thread auto-reply Switch, both one-click scope links, and 20
   await view.toggle({ label: '豁免群话题内免 @ 自动续聊' })
   assert.deepEqual(botPatches.at(-1), { allowGroupThreadWithoutMention: false })
 
-  // Config tab: 10-scope link + standalone group_msg link + 20 MCP tools.
+  // Config tab: 11-scope link + standalone group_msg link + 21 MCP tools.
   await view.select({ type: 'Tabs' }, 'config')
-  assert.ok(view.find({ type: 'Link', text: '一键补齐全部 10 项飞书扩展权限' }))
+  assert.ok(view.find({ type: 'Link', text: '一键补齐全部 11 项飞书扩展权限' }))
   assert.ok(view.find({ type: 'Link', text: '仅补开群消息权限（im:message.group_msg）' }))
-  assert.ok(view.find({ text: /全部 20 个 MCP 工具速览/ }))
+  assert.ok(view.find({ text: /全部 21 个 MCP 工具速览/ }))
   assert.ok(view.find({ text: /通讯录权限范围/ }))
 
   assert.deepEqual(view.errors, [])
