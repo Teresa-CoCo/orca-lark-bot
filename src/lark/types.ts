@@ -60,6 +60,36 @@ export interface LarkBotInfo {
   appName?: string
 }
 
+export type MediaResourceType = 'image' | 'file'
+
+export interface DownloadMessageResourceRequest {
+  messageId: string
+  fileKey: string
+  type: MediaResourceType
+  /** Target directory (pre-created 0o700 by MediaCacheManager). */
+  targetDir: string
+  /** File name prefix, e.g. `01_` / `q01_` / `f01_` / `m_<hash>_`. */
+  fileNamePrefix: string
+  /** Optional known original file name hint (e.g. `file_name` from a `file` message). */
+  hintFileName?: string
+  /** Hard byte limit for streaming download (default 20 MiB). */
+  maxBytes?: number
+  /** Per-file download timeout in ms (default 12s). */
+  timeoutMs?: number
+  /** Optional shared cancellation signal (e.g. overall batch budget). */
+  signal?: AbortSignal
+}
+
+export interface DownloadedMessageResource {
+  /** Real `path.resolve()` absolute path on disk (never `~` or relative). */
+  localPath: string
+  /** Sanitized final file name including prefix. */
+  fileName: string
+  /** Detected MIME type (magic bytes preferred, fallback to response header). */
+  contentType: string
+  sizeBytes: number
+}
+
 export interface LarkTransportStatus {
   state: ConnectionState
   since: number
@@ -122,4 +152,6 @@ export interface LarkTransport {
     card: Record<string, unknown>
     uuid?: string
   }): Promise<{ messageId: string }>
+  /** `GET /open-apis/im/v1/messages/:message_id/resources/:file_key?type=image|file` streamed to disk. */
+  downloadMessageResource?(params: DownloadMessageResourceRequest): Promise<DownloadedMessageResource>
 }

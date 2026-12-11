@@ -1,8 +1,24 @@
-import { readFile, realpath, stat } from 'node:fs/promises'
-import { basename, extname } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { chmod, mkdir, open, readFile, realpath, rename, stat, unlink, type FileHandle } from 'node:fs/promises'
+import { basename, extname, join } from 'node:path'
 import { buildPrefillUrl } from './app-registration'
 import { buildMarkdownCard } from './cards'
-import { BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, type LarkBotInfo } from './types'
+import {
+  assertPathWithinDir,
+  detectMagicBytes,
+  extensionFromContentType,
+  MAX_MEDIA_FILE_BYTES,
+  MEDIA_PER_FILE_TIMEOUT_MS,
+  parseContentDispositionFileName,
+  sanitizeMediaFileName
+} from './media-store'
+import {
+  BOT_INFO_TIMEOUT_MS,
+  FEISHU_HTTP_TIMEOUT_MS,
+  type DownloadedMessageResource,
+  type DownloadMessageResourceRequest,
+  type LarkBotInfo
+} from './types'
 
 const SAFE_PATH_SEGMENT_RE = /^[A-Za-z0-9_.-]{1,128}$/
 const TOKEN_INVALID_CODES = new Set([99991663, 99991668, 99991664])
@@ -141,6 +157,23 @@ export class FeishuOpenApiError extends Error {
   }
 }
 
+export class MediaResourceTooLargeError extends Error {
+  readonly maxBytes: number
+  readonly actualBytes?: number
+
+  constructor(maxBytes: number, actualBytes?: number) {
+    const limitMb = Math.round(maxBytes / (1024 * 1024))
+    super(
+      actualBytes !== undefined
+        ? `Media resource exceeds ${limitMb} MB limit (${actualBytes} > ${maxBytes} bytes)`
+        : `Media resource exceeds ${limitMb} MB limit (${maxBytes} bytes)`
+    )
+    this.name = 'MediaResourceTooLargeError'
+    this.maxBytes = maxBytes
+    this.actualBytes = actualBytes
+  }
+}
+
 export interface ParsedFeishuApiError {
   ok: false
   code: 'permission_denied' | 'invalid_params' | 'api_error'
@@ -234,7 +267,9 @@ export function parseFeishuApiError(
       40004:
         '无权访问目标部门通讯录数据（40004）。请在飞书开发者后台「权限管理 → 数据权限 / 通讯录权限范围」将范围设为「全部成员」或包含目标部门并发布版本。',
       230001: '飞书接口参数错误（230001），请检查接收方 ID 或消息格式。',
-      232001: '机器人不在目标群聊中或无权操作该群（232001），请先将机器人拉入群聊。'
+      232001: '机器人不在目标群聊中或无权操作该群（232001），请先将机器人拉入群聊。',
+      234003: '目标资源不在指定消息中或无权访问（234003），请确认 message_id 与 file_key 对应关系。',
+      234043: '飞书接口限制：合并转发内嵌资源暂不支持直接下载，请将目标图片或文件单独转发后重试（234043）。'
     }
     const hint = err.feishuCode !== undefined ? hintByCode[err.feishuCode] : undefined
     return {
@@ -860,6 +895,335 @@ export class FeishuOpenApiClient {
       file_type: resolvedType,
       file_size: bytes.byteLength
     }
+  }
+
+  /**
+   * Streams a Feishu message image/file resource to disk via
+   * `GET /open-apis/im/v1/messages/:message_id/resources/:file_key?type=image|file`.
+   * Enforces a hard byte limit without buffering large payloads in RAM, distinguishes
+   * HTTP 200 JSON API error envelopes from real `.json` user attachments, retries once
+   * on expired tenant tokens, and commits atomically with `0o600` permissions.
+   */
+  async downloadMessageResource(params: DownloadMessageResourceRequest): Promise<DownloadedMessageResource> {
+    if (params.type !== 'image' && params.type !== 'file') {
+      throw Object.assign(new Error(`Invalid resource type "${String(params.type)}": expected "image" or "file"`), {
+        code: 'invalid_params'
+      })
+    }
+    const safeMessageId = assertSafePathSegment(params.messageId, 'message_id')
+    const safeFileKey = assertSafePathSegment(params.fileKey, 'file_key')
+    const maxBytes = params.maxBytes ?? MAX_MEDIA_FILE_BYTES
+    const timeoutMs = params.timeoutMs ?? MEDIA_PER_FILE_TIMEOUT_MS
+    const path = `/open-apis/im/v1/messages/${safeMessageId}/resources/${safeFileKey}?type=${params.type}`
+    const MAX_JSON_PROBE_BYTES = 64 * 1024
+
+    const buildApiErrorFromEnvelope = (
+      res: Response,
+      rawText: string,
+      parsed: FeishuApiEnvelope | null
+    ): FeishuOpenApiError => {
+      const feishuCode = typeof parsed?.code === 'number' ? parsed.code : undefined
+      const retryAfterMs = parseRetryAfterMs(res.headers, this.now())
+      const feishuMsg = parsed?.msg ?? (!parsed && rawText.trim() ? rawText.trim().slice(0, 200) : undefined)
+      const violations = (parsed?.error?.permission_violations ?? [])
+        .map((v) => v.subject ?? '')
+        .filter((s) => s.length > 0)
+      const helps = (parsed?.error?.helps ?? [])
+        .map((h) => h.url ?? '')
+        .filter((u) => u.length > 0)
+      return new FeishuOpenApiError({
+        message: `Feishu API GET ${path} failed (HTTP ${res.status}, code=${feishuCode}): ${feishuMsg ?? 'unknown'}`,
+        httpStatus: res.status,
+        feishuCode,
+        feishuMsg,
+        retryAfterMs,
+        permissionViolations: violations,
+        helpUrls: helps
+      })
+    }
+
+    const tryParseEnvelope = (rawText: string): FeishuApiEnvelope | null => {
+      if (!rawText.trim()) return null
+      try {
+        const parsed = JSON.parse(rawText) as unknown
+        return isObject(parsed) ? (parsed as FeishuApiEnvelope) : null
+      } catch {
+        return null
+      }
+    }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const deadline = withDeadline(params.signal, timeoutMs)
+      deadline.throwIfAborted()
+      const token = await this.getTenantAccessToken(deadline)
+      deadline.throwIfAborted()
+
+      const res = await this.fetchImpl(`${this.domain}${path}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`
+        },
+        signal: deadline
+      })
+
+      if (!res.ok) {
+        const errChunks: Uint8Array[] = []
+        let errBytes = 0
+        if (res.body) {
+          const reader = res.body.getReader()
+          try {
+            while (errBytes < MAX_JSON_PROBE_BYTES) {
+              const { done, value } = await reader.read()
+              if (done) break
+              if (!value || value.byteLength === 0) continue
+              const remaining = MAX_JSON_PROBE_BYTES - errBytes
+              errChunks.push(value.byteLength > remaining ? value.subarray(0, remaining) : value)
+              errBytes += Math.min(value.byteLength, remaining)
+              if (errBytes >= MAX_JSON_PROBE_BYTES) {
+                await reader.cancel().catch(() => undefined)
+                break
+              }
+            }
+          } finally {
+            reader.releaseLock()
+          }
+        } else {
+          const fallbackText = (await res.text().catch(() => '')).slice(0, MAX_JSON_PROBE_BYTES)
+          errChunks.push(Buffer.from(fallbackText, 'utf8'))
+        }
+        const rawText = Buffer.concat(errChunks).toString('utf8')
+        const parsed = tryParseEnvelope(rawText)
+        const feishuCode = typeof parsed?.code === 'number' ? parsed.code : undefined
+        if (feishuCode !== undefined && TOKEN_INVALID_CODES.has(feishuCode)) {
+          this.invalidateToken()
+          if (attempt === 0 && !deadline.aborted) {
+            continue
+          }
+        }
+        throw buildApiErrorFromEnvelope(res, rawText, parsed)
+      }
+
+      // Pre-check Content-Length before allocating disk or reading stream.
+      const clHeader = res.headers.get('content-length')
+      if (clHeader) {
+        const cl = Number(clHeader)
+        if (Number.isFinite(cl) && cl > maxBytes) {
+          await res.body?.cancel().catch(() => undefined)
+          throw new MediaResourceTooLargeError(maxBytes, cl)
+        }
+      }
+
+      const rawContentType = (res.headers.get('content-type') ?? '').trim()
+      const contentDisposition = (res.headers.get('content-disposition') ?? '').trim()
+      const isPotentialJsonError =
+        rawContentType.toLowerCase().includes('application/json') && contentDisposition.length === 0
+
+      await mkdir(params.targetDir, { recursive: true, mode: 0o700 })
+      const tmpPath = join(params.targetDir, `.${randomUUID()}.part`)
+      const headerBuf = new Uint8Array(64)
+      let headerLen = 0
+      let bytesWritten = 0
+      let fh: FileHandle | null = null
+      let renamed = false
+
+      const captureHeader = (chunk: Uint8Array): void => {
+        if (headerLen >= headerBuf.byteLength || chunk.byteLength === 0) return
+        const take = Math.min(headerBuf.byteLength - headerLen, chunk.byteLength)
+        headerBuf.set(chunk.subarray(0, take), headerLen)
+        headerLen += take
+      }
+
+      const writeChunk = async (chunk: Uint8Array): Promise<void> => {
+        if (chunk.byteLength === 0) return
+        if (bytesWritten + chunk.byteLength > maxBytes) {
+          throw new MediaResourceTooLargeError(maxBytes)
+        }
+        if (!fh) {
+          fh = await open(tmpPath, 'wx', 0o600)
+        }
+        captureHeader(chunk)
+        await fh.write(chunk)
+        bytesWritten += chunk.byteLength
+      }
+
+      let shouldRetryToken = false
+      try {
+        if (res.body) {
+          const reader = res.body.getReader()
+          const onAbort = (): void => {
+            void reader.cancel(deadline.reason).catch(() => undefined)
+          }
+          deadline.addEventListener('abort', onAbort, { once: true })
+          try {
+            if (isPotentialJsonError) {
+              const probeChunks: Uint8Array[] = []
+              let probeBytes = 0
+              let eof = false
+              const probeCap = Math.min(MAX_JSON_PROBE_BYTES, maxBytes)
+
+              while (probeBytes <= probeCap) {
+                deadline.throwIfAborted()
+                const { done, value } = await reader.read()
+                if (done) {
+                  eof = true
+                  break
+                }
+                if (!value || value.byteLength === 0) continue
+                if (probeBytes + value.byteLength > maxBytes) {
+                  await reader.cancel().catch(() => undefined)
+                  throw new MediaResourceTooLargeError(maxBytes)
+                }
+                probeChunks.push(value)
+                probeBytes += value.byteLength
+                if (probeBytes > MAX_JSON_PROBE_BYTES) break
+              }
+
+              if (eof) {
+                const rawText = Buffer.concat(probeChunks).toString('utf8')
+                const parsed = tryParseEnvelope(rawText)
+                if (parsed && typeof parsed.code === 'number' && parsed.code !== 0 && typeof parsed.msg === 'string') {
+                  if (TOKEN_INVALID_CODES.has(parsed.code)) {
+                    this.invalidateToken()
+                    if (attempt === 0 && !deadline.aborted) {
+                      shouldRetryToken = true
+                    } else {
+                      throw buildApiErrorFromEnvelope(res, rawText, parsed)
+                    }
+                  } else {
+                    throw buildApiErrorFromEnvelope(res, rawText, parsed)
+                  }
+                } else {
+                  // Genuine user `.json` file: flush probed chunks to disk.
+                  for (const chunk of probeChunks) {
+                    await writeChunk(chunk)
+                  }
+                  if (!fh) {
+                    fh = await open(tmpPath, 'wx', 0o600)
+                  }
+                }
+              } else {
+                // Exceeded 64 KiB without EOF: real `.json` file, stream buffered + remaining chunks.
+                for (const chunk of probeChunks) {
+                  await writeChunk(chunk)
+                }
+                while (true) {
+                  deadline.throwIfAborted()
+                  const { done, value } = await reader.read()
+                  if (done) break
+                  if (!value || value.byteLength === 0) continue
+                  if (bytesWritten + value.byteLength > maxBytes) {
+                    await reader.cancel().catch(() => undefined)
+                    throw new MediaResourceTooLargeError(maxBytes)
+                  }
+                  await writeChunk(value)
+                }
+              }
+            } else {
+              while (true) {
+                deadline.throwIfAborted()
+                const { done, value } = await reader.read()
+                if (done) break
+                if (!value || value.byteLength === 0) continue
+                if (bytesWritten + value.byteLength > maxBytes) {
+                  await reader.cancel().catch(() => undefined)
+                  throw new MediaResourceTooLargeError(maxBytes)
+                }
+                await writeChunk(value)
+              }
+              if (!fh) {
+                fh = await open(tmpPath, 'wx', 0o600)
+              }
+            }
+          } finally {
+            deadline.removeEventListener('abort', onAbort)
+            reader.releaseLock()
+          }
+        } else {
+          const buf = new Uint8Array(await res.arrayBuffer())
+          if (buf.byteLength > maxBytes) {
+            throw new MediaResourceTooLargeError(maxBytes, buf.byteLength)
+          }
+          if (isPotentialJsonError && buf.byteLength <= MAX_JSON_PROBE_BYTES) {
+            const rawText = Buffer.from(buf).toString('utf8')
+            const parsed = tryParseEnvelope(rawText)
+            if (parsed && typeof parsed.code === 'number' && parsed.code !== 0 && typeof parsed.msg === 'string') {
+              if (TOKEN_INVALID_CODES.has(parsed.code)) {
+                this.invalidateToken()
+                if (attempt === 0 && !deadline.aborted) {
+                  shouldRetryToken = true
+                } else {
+                  throw buildApiErrorFromEnvelope(res, rawText, parsed)
+                }
+              } else {
+                throw buildApiErrorFromEnvelope(res, rawText, parsed)
+              }
+            }
+          }
+          if (!shouldRetryToken) {
+            await writeChunk(buf)
+            if (!fh) {
+              fh = await open(tmpPath, 'wx', 0o600)
+            }
+          }
+        }
+
+        if (shouldRetryToken) {
+          continue
+        }
+
+        if (fh) {
+          const handleToClose = fh
+          fh = null
+          await handleToClose.close()
+        }
+
+        const magic = detectMagicBytes(headerBuf.subarray(0, headerLen))
+        const cdFileName = parseContentDispositionFileName(contentDisposition)
+        const rawName = cdFileName || params.hintFileName
+        const headerMime = rawContentType ? rawContentType.split(';')[0]?.trim().toLowerCase() : ''
+        const resolvedContentType = magic?.mime || headerMime || 'application/octet-stream'
+        const mimeExt = extensionFromContentType(rawContentType)
+
+        const fileName =
+          params.type === 'image'
+            ? sanitizeMediaFileName({
+                rawName,
+                prefix: params.fileNamePrefix,
+                fallbackBase: 'image',
+                forceExt: magic?.ext,
+                fallbackExt: mimeExt ?? '.bin'
+              })
+            : sanitizeMediaFileName({
+                rawName,
+                prefix: params.fileNamePrefix,
+                fallbackBase: 'file',
+                fallbackExt: magic?.ext ?? mimeExt ?? (rawName ? undefined : '.bin')
+              })
+
+        const finalPath = assertPathWithinDir(params.targetDir, fileName)
+        await chmod(tmpPath, 0o600).catch(() => undefined)
+        await rename(tmpPath, finalPath)
+        renamed = true
+
+        return {
+          localPath: finalPath,
+          fileName,
+          contentType: resolvedContentType,
+          sizeBytes: bytesWritten
+        }
+      } finally {
+        if (fh) {
+          const handleToClose = fh
+          fh = null
+          await handleToClose.close().catch(() => undefined)
+        }
+        if (!renamed) {
+          await unlink(tmpPath).catch(() => undefined)
+        }
+      }
+    }
+
+    throw new Error('Feishu downloadMessageResource failed after token refresh retry')
   }
 
   logDebug(msg: string): void {

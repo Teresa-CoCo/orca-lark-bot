@@ -1,8 +1,10 @@
 import type { TransportMode } from '../types'
 import { FeishuDirectTransport, type FeishuDirectTransportOptions } from './feishu-transport'
 import { describeMessageContent, parseRawMessageItems } from './message-content'
-import { FeishuOpenApiError, parseRetryAfterMs, RATE_LIMIT_FEISHU_CODES } from './openapi-client'
+import { FeishuOpenApiClient, FeishuOpenApiError, parseRetryAfterMs, RATE_LIMIT_FEISHU_CODES } from './openapi-client'
 import type {
+  DownloadedMessageResource,
+  DownloadMessageResourceRequest,
   LarkIncomingMessage,
   LarkMessageHandler,
   LarkMessageItem,
@@ -150,6 +152,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
   private readonly domain: string
   private readonly log: (msg: string) => void
   private readonly client: InstanceType<LarkNodeSdkModule['Client']>
+  private readonly openApi: FeishuOpenApiClient
   private readonly logger: SdkLogger
   private wsClient: { start(opts: { eventDispatcher: unknown }): Promise<void>; close?(): Promise<void> | void } | null = null
   private status: LarkTransportStatus
@@ -168,6 +171,15 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       domain: this.domain,
       logger: this.logger
     })
+    this.openApi =
+      options.openApiClient ??
+      new FeishuOpenApiClient({
+        appId: this.appId,
+        appSecret: this.appSecret,
+        domain: this.domain,
+        fetchImpl: options.fetchImpl,
+        log: this.log
+      })
     this.status = {
       state: 'offline',
       since: Date.now(),
@@ -461,6 +473,10 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     const messageId = res.data?.message_id
     if (!messageId) throw new Error('Feishu node-sdk im.message.create returned no message_id')
     return { messageId }
+  }
+
+  async downloadMessageResource(params: DownloadMessageResourceRequest): Promise<DownloadedMessageResource> {
+    return this.openApi.downloadMessageResource(params)
   }
 }
 

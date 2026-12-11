@@ -1,4 +1,15 @@
+import { chmod, mkdir, writeFile } from 'node:fs/promises'
+import {
+  assertPathWithinDir,
+  detectMagicBytes,
+  extensionFromContentType,
+  MAX_MEDIA_FILE_BYTES,
+  sanitizeMediaFileName
+} from './lark/media-store'
+import { MediaResourceTooLargeError } from './lark/openapi-client'
 import type {
+  DownloadedMessageResource,
+  DownloadMessageResourceRequest,
   LarkIncomingMessage,
   LarkMessageHandler,
   LarkMessageItem,
@@ -6,7 +17,8 @@ import type {
   LarkReplyResult,
   LarkStatusHandler,
   LarkTransport,
-  LarkTransportStatus
+  LarkTransportStatus,
+  MediaResourceType
 } from './lark/types'
 
 export interface RecordedCardReply {
@@ -52,6 +64,25 @@ export interface RecordedReaction {
   reactionId?: string
 }
 
+export interface RecordedDownloadResourceCall {
+  messageId: string
+  fileKey: string
+  type: MediaResourceType
+  targetDir: string
+  fileNamePrefix: string
+  hintFileName?: string
+  maxBytes?: number
+  timeoutMs?: number
+}
+
+export interface MockResourceEntry {
+  bytes: Uint8Array | string
+  contentType?: string
+  fileName?: string
+  delayMs?: number
+  error?: Error
+}
+
 /**
  * Deterministic in-memory Feishu transport for offline unit and integration tests.
  */
@@ -71,6 +102,9 @@ export class MockLarkTransport implements LarkTransport {
   /** Receive ids (chat_id / open_id) whose `sendCard` should fail. */
   readonly failSendCardForReceiveIds = new Set<string>()
   readonly failReplyForMessageIds = new Set<string>()
+  readonly downloadResourceCalls: RecordedDownloadResourceCall[] = []
+  /** Scripted `downloadMessageResource` entries keyed by `${messageId}:${fileKey}` or `fileKey`. */
+  readonly resourceLookup = new Map<string, MockResourceEntry | Error>()
 
   private onMessage?: LarkMessageHandler
   private onStatus?: LarkStatusHandler
@@ -216,5 +250,108 @@ export class MockLarkTransport implements LarkTransport {
       })
     }
     return { messageId }
+  }
+
+  async downloadMessageResource(params: DownloadMessageResourceRequest): Promise<DownloadedMessageResource> {
+    this.downloadResourceCalls.push({
+      messageId: params.messageId,
+      fileKey: params.fileKey,
+      type: params.type,
+      targetDir: params.targetDir,
+      fileNamePrefix: params.fileNamePrefix,
+      hintFileName: params.hintFileName,
+      maxBytes: params.maxBytes,
+      timeoutMs: params.timeoutMs
+    })
+
+    const scripted = this.resourceLookup.get(`${params.messageId}:${params.fileKey}`) ?? this.resourceLookup.get(params.fileKey)
+    const delayMs = scripted && !(scripted instanceof Error) ? (scripted.delayMs ?? 0) : 0
+    const timeoutMs = params.timeoutMs
+
+    if (params.signal?.aborted) {
+      throw Object.assign(new Error('download aborted'), { name: 'AbortError' })
+    }
+
+    if (delayMs > 0) {
+      await new Promise<void>((resolveDelay, rejectDelay) => {
+        let done = false
+        let delayTimer: ReturnType<typeof setTimeout> | undefined
+        let timeoutTimer: ReturnType<typeof setTimeout> | undefined
+        const cleanup = (): void => {
+          if (delayTimer) clearTimeout(delayTimer)
+          if (timeoutTimer) clearTimeout(timeoutTimer)
+          params.signal?.removeEventListener('abort', onAbort)
+        }
+        const onAbort = (): void => {
+          if (done) return
+          done = true
+          cleanup()
+          rejectDelay(Object.assign(new Error('download aborted'), { name: 'AbortError' }))
+        }
+        params.signal?.addEventListener('abort', onAbort, { once: true })
+        if (timeoutMs !== undefined && timeoutMs > 0) {
+          timeoutTimer = setTimeout(() => {
+            if (done) return
+            done = true
+            cleanup()
+            rejectDelay(Object.assign(new Error(`download timed out after ${timeoutMs}ms`), { name: 'TimeoutError' }))
+          }, timeoutMs)
+        }
+        delayTimer = setTimeout(() => {
+          if (done) return
+          done = true
+          cleanup()
+          resolveDelay()
+        }, delayMs)
+      })
+    }
+
+    if (params.signal?.aborted) {
+      throw Object.assign(new Error('download aborted'), { name: 'AbortError' })
+    }
+    if (scripted instanceof Error) throw scripted
+    if (!scripted) {
+      throw new Error(`Simulated downloadMessageResource 404 for ${params.messageId}/${params.fileKey}`)
+    }
+    if (scripted.error) throw scripted.error
+
+    const bytes = typeof scripted.bytes === 'string' ? Buffer.from(scripted.bytes, 'utf8') : scripted.bytes
+    const maxBytes = params.maxBytes ?? MAX_MEDIA_FILE_BYTES
+    if (bytes.byteLength > maxBytes) {
+      throw new MediaResourceTooLargeError(maxBytes, bytes.byteLength)
+    }
+
+    const magic = detectMagicBytes(bytes.subarray(0, 64))
+    const rawName = scripted.fileName || params.hintFileName
+    const headerMime = scripted.contentType ? scripted.contentType.split(';')[0]?.trim().toLowerCase() : ''
+    const resolvedContentType = magic?.mime || headerMime || 'application/octet-stream'
+    const mimeExt = extensionFromContentType(scripted.contentType)
+    const fileName =
+      params.type === 'image'
+        ? sanitizeMediaFileName({
+            rawName,
+            prefix: params.fileNamePrefix,
+            fallbackBase: 'image',
+            forceExt: magic?.ext,
+            fallbackExt: mimeExt ?? '.bin'
+          })
+        : sanitizeMediaFileName({
+            rawName,
+            prefix: params.fileNamePrefix,
+            fallbackBase: 'file',
+            fallbackExt: magic?.ext ?? mimeExt ?? (rawName ? undefined : '.bin')
+          })
+
+    await mkdir(params.targetDir, { recursive: true, mode: 0o700 })
+    const finalPath = assertPathWithinDir(params.targetDir, fileName)
+    await writeFile(finalPath, bytes, { mode: 0o600 })
+    await chmod(finalPath, 0o600).catch(() => undefined)
+
+    return {
+      localPath: finalPath,
+      fileName,
+      contentType: resolvedContentType,
+      sizeBytes: bytes.byteLength
+    }
   }
 }

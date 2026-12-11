@@ -72,8 +72,19 @@ declare module 'node:http' {
 declare module 'node:fs/promises' {
   export interface FileStats {
     size: number
+    mtimeMs: number
     isFile(): boolean
     isDirectory(): boolean
+    isSymbolicLink(): boolean
+  }
+  export interface FileHandle {
+    write(
+      buffer: Uint8Array,
+      offset?: number,
+      length?: number,
+      position?: number | null
+    ): Promise<{ bytesWritten: number; buffer: Uint8Array }>
+    close(): Promise<void>
   }
   export function mkdir(path: string, options?: { recursive?: boolean; mode?: number }): Promise<string | undefined>
   export function writeFile(
@@ -81,16 +92,21 @@ declare module 'node:fs/promises' {
     data: string | Uint8Array,
     options?: 'utf8' | { encoding?: 'utf8'; mode?: number }
   ): Promise<void>
+  export function open(path: string, flags: string, mode?: number): Promise<FileHandle>
   export function chmod(path: string, mode: number): Promise<void>
   export function rename(oldPath: string, newPath: string): Promise<void>
   export function unlink(path: string): Promise<void>
   export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
   export function readFile(path: string, encoding: 'utf8'): Promise<string>
   export function readFile(path: string): Promise<NodeBufferLike>
+  export function readdir(path: string): Promise<string[]>
   export function stat(path: string): Promise<FileStats>
+  export function lstat(path: string): Promise<FileStats>
   export function realpath(path: string): Promise<string>
   export function truncate(path: string, len?: number): Promise<void>
   export function access(path: string): Promise<void>
+  export function symlink(target: string, path: string): Promise<void>
+  export function utimes(path: string, atime: number | Date, mtime: number | Date): Promise<void>
 }
 
 declare module 'node:zlib' {
@@ -108,6 +124,7 @@ declare module 'node:os' {
 }
 
 declare module 'node:path' {
+  export const sep: string
   export function basename(p: string): string
   export function dirname(p: string): string
   export function extname(p: string): string

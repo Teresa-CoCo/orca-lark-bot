@@ -10,6 +10,8 @@ import {
 import { describeMessageContent, parseRawMessageItems } from './message-content'
 import { FeishuOpenApiClient } from './openapi-client'
 import type {
+  DownloadedMessageResource,
+  DownloadMessageResourceRequest,
   LarkBotInfo,
   LarkIncomingMessage,
   LarkMention,
@@ -567,5 +569,9 @@ export class FeishuDirectTransport implements LarkTransport {
     )
     if (!data.message_id) throw new Error('Feishu message create returned no message_id')
     return { messageId: data.message_id }
+  }
+
+  async downloadMessageResource(params: DownloadMessageResourceRequest): Promise<DownloadedMessageResource> {
+    return this.openApi.downloadMessageResource(params)
   }
 }
