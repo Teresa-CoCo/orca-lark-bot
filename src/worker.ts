@@ -1,6 +1,6 @@
 // Orca trusted-worker entry for Lark Bot Bridge.
 // Runs one or more persistent Feishu WebSocket transports + a shared authenticated loopback
-// callback & MCP server (20 tools), persists dedupe/bindings/owner/v2 bot profiles in orca.storage,
+// callback & MCP server (21 tools), persists dedupe/bindings/owner/v2 bot profiles in orca.storage,
 // stores all App Secrets & Webhook URLs in orca.secrets, updates Orca's status bar, and answers
 // the right-sidebar TSX panel via orca.panels.handle.
 
@@ -721,7 +721,10 @@ export class BridgeWorkerController {
           ...(binding.threadId ? { threadId: binding.threadId } : {}),
           isExemptGroup
         }
-      }
+      },
+      downloadMessageResourceToCache: this.mediaCache
+        ? (input) => this.mediaCache!.downloadSingleForMcp(input)
+        : undefined
     }
   }
 

@@ -1503,7 +1503,7 @@ function renderConfigTab(
           <Separator />
           <Stack gap="xs">
             <Text size="xs" muted>
-              全量扩展权限（{ALL_EXTENDED_SCOPE_LIST.length} 项：群聊 / 文件上传 / 通讯录查人 / 群消息）：{EXTENDED_SCOPE_SUMMARY}
+              全量扩展权限（{ALL_EXTENDED_SCOPE_LIST.length} 项：群聊 / 消息附件读取 / 文件上传 / 通讯录查人 / 群消息）：{EXTENDED_SCOPE_SUMMARY}
             </Text>
             {bot.extendedScopesUrl ? (
               <Stack gap="xs">

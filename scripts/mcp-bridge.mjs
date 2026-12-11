@@ -11,7 +11,7 @@
  * worker restarts and ephemeral port changes are completely transparent to the Bot.
  *
  * `tools/list` queries `${runtime.callbackUrl}/mcp` dynamically (falling back to the
- * built-in 20-tool manifest when the worker is offline). `tools/call` forwards JSON-RPC
+ * built-in 21-tool manifest when the worker is offline). `tools/call` forwards JSON-RPC
  * directly to `${runtime.callbackUrl}/mcp` and optionally attaches `x-orca-session-id`
  * when `ORCA_SESSION_ID` is present in the environment.
  */
@@ -277,6 +277,22 @@ const FALLBACK_TOOLS = [
         caption: { type: 'string' }
       },
       required: ['file_path']
+    }
+  },
+  {
+    name: 'lark_message_resource_get',
+    description:
+      'Download a Feishu message image or file attachment on demand via GET /open-apis/im/v1/messages/:message_id/resources/:file_key?type=image|file into the plugin local media cache (<= 20 MB, 0o600) and return its resolved absolute local_path (Owner sessions only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS,
+        message_id: { type: 'string' },
+        file_key: { type: 'string' },
+        type: { type: 'string', enum: ['image', 'file'] },
+        file_name: { type: 'string' }
+      },
+      required: ['message_id', 'file_key', 'type']
     }
   },
   {

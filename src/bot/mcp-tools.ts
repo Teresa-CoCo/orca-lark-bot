@@ -1,9 +1,11 @@
 import {
+  assertSafePathSegment,
   FeishuOpenApiError,
   parseFeishuApiError,
   VALID_FEISHU_FILE_TYPES,
   type FeishuOpenApiClient
 } from '../lark/openapi-client'
+import type { DownloadedMessageResource, MediaResourceType } from '../lark/types'
 import type { ConnectionState, ExemptGroupEntry, FeishuChatType } from '../types'
 import { parseOrcaSessionIdHint } from './orca-session-client'
 
@@ -16,15 +18,16 @@ export interface McpToolDefinition {
 }
 
 /**
- * Extended Feishu tenant scopes used by OpenAPI MCP tools (group management, file upload, and
- * Contact v3 lookup). Combined with `GROUP_MSG_TENANT_SCOPE` (`im:message.group_msg`) in the
- * panel's one-click scope URL (10 scopes total).
+ * Extended Feishu tenant scopes used by OpenAPI MCP tools (group management, message resource
+ * viewing, file upload, and Contact v3 lookup). Combined with `GROUP_MSG_TENANT_SCOPE`
+ * (`im:message.group_msg`) in the panel's one-click scope URL (11 scopes total).
  */
 export const EXTENDED_API_TENANT_SCOPES: readonly string[] = [
   'im:chat:readonly',
   'im:chat:create',
   'im:chat.members:write_only',
   'im:chat.members:read',
+  'im:message:readonly',
   'im:resource',
   'contact:contact.base:readonly',
   'contact:department.base:readonly',
@@ -395,6 +398,29 @@ export const OPENAPI_MCP_TOOLS: readonly McpToolDefinition[] = [
     }
   },
   {
+    name: 'lark_message_resource_get',
+    description:
+      'Download a Feishu message image or file attachment on demand via GET /open-apis/im/v1/messages/:message_id/resources/:file_key?type=image|file into the plugin local media cache (<= 20 MB, 0o600) and return its resolved absolute local_path (requires im:message:readonly or im:message). Owner sessions only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...BOT_IDENTITY_PROPS,
+        message_id: { type: 'string', description: 'Feishu message_id (e.g. om_xxxx) containing the resource.' },
+        file_key: { type: 'string', description: 'Feishu image_key or file_key of the attachment.' },
+        type: {
+          type: 'string',
+          enum: ['image', 'file'],
+          description: 'Resource type: "image" or "file".'
+        },
+        file_name: {
+          type: 'string',
+          description: 'Optional display filename hint (sanitized; target directory is always managed by the plugin).'
+        }
+      },
+      required: ['message_id', 'file_key', 'type']
+    }
+  },
+  {
     name: 'lark_user_batch_get_id',
     description:
       'Resolve Feishu user IDs from emails and/or mobile numbers via POST /open-apis/contact/v3/users/batch_get_id (requires contact:user.id:readonly).',
@@ -633,6 +659,13 @@ export interface FeishuMcpToolsProvider {
   registerOutboundTakeoverBinding?: (
     input: OutboundTakeoverBindingInput
   ) => Promise<OutboundTakeoverBindingResult>
+  downloadMessageResourceToCache?: (input: {
+    client: FeishuOpenApiClient
+    messageId: string
+    fileKey: string
+    type: MediaResourceType
+    fileName?: string
+  }) => Promise<DownloadedMessageResource>
 }
 
 const TOOL_FALLBACK_SCOPES: Record<string, readonly string[]> = {
@@ -645,6 +678,7 @@ const TOOL_FALLBACK_SCOPES: Record<string, readonly string[]> = {
   lark_message_send: ['im:message:send_as_bot'],
   lark_message_reply: ['im:message:send_as_bot'],
   lark_file_send: ['im:resource', 'im:message', 'im:message:send_as_bot'],
+  lark_message_resource_get: ['im:message:readonly', 'im:resource'],
   lark_user_batch_get_id: ['contact:user.id:readonly'],
   lark_user_get: ['contact:user.base:readonly'],
   lark_contact_list_departments: ['contact:contact.base:readonly', 'contact:department.base:readonly'],
@@ -1237,10 +1271,16 @@ export async function executeOpenApiMcpTool(
     }
   }
 
-  // `lark_file_send`, `lark_bridge_takeover`, and `lark_message_send({ bind_current_chat: true })`
-  // require Owner caller authorization BEFORE touching local files or sending any Feishu message.
+  // `lark_file_send`, `lark_message_resource_get`, `lark_bridge_takeover`, and
+  // `lark_message_send({ bind_current_chat: true })` require Owner caller authorization
+  // BEFORE touching local files or making any Feishu API call.
   const bindCurrentChat = toolName === 'lark_message_send' && readOptionalBool(args, 'bind_current_chat') === true
-  if (toolName === 'lark_file_send' || toolName === 'lark_bridge_takeover' || bindCurrentChat) {
+  if (
+    toolName === 'lark_file_send' ||
+    toolName === 'lark_message_resource_get' ||
+    toolName === 'lark_bridge_takeover' ||
+    bindCurrentChat
+  ) {
     const auth = await authorizeIfSupported(args, provider, meta)
     if (!auth.allowed) {
       return { ok: false, code: 'forbidden', reason: auth.reason, message: auth.message }
@@ -1935,6 +1975,47 @@ export async function executeOpenApiMcpTool(
           ...(sentMessageId ? { message_id: sentMessageId } : {}),
           ...(captionMessageId ? { caption_message_id: captionMessageId } : {}),
           data: fileMsgData
+        }
+      }
+
+      case 'lark_message_resource_get': {
+        const messageId = readOptionalString(args, 'message_id')
+        if (!messageId) return invalid('Missing required string field: message_id')
+        const fileKey = readOptionalString(args, 'file_key')
+        if (!fileKey) return invalid('Missing required string field: file_key')
+        const rawType = readOptionalString(args, 'type')
+        if (rawType !== 'image' && rawType !== 'file') {
+          return invalid('Invalid or missing field: type (must be "image" or "file")')
+        }
+        const fileName = readOptionalString(args, 'file_name')
+        // Validate path segments eagerly before touching disk or issuing any HTTP request.
+        assertSafePathSegment(messageId, 'message_id')
+        assertSafePathSegment(fileKey, 'file_key')
+        if (!provider.downloadMessageResourceToCache) {
+          return {
+            ok: false,
+            code: 'unavailable',
+            bot_id: botId,
+            message: 'Local media cache is unavailable in this runtime.'
+          }
+        }
+        const downloaded = await provider.downloadMessageResourceToCache({
+          client,
+          messageId,
+          fileKey,
+          type: rawType,
+          fileName
+        })
+        return {
+          ok: true,
+          bot_id: botId,
+          message_id: messageId,
+          file_key: fileKey,
+          type: rawType,
+          local_path: downloaded.localPath,
+          file_name: downloaded.fileName,
+          content_type: downloaded.contentType,
+          size_bytes: downloaded.sizeBytes
         }
       }
 

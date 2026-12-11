@@ -3,7 +3,7 @@
   "id": "lark-bot-bridge",
   "name": "Lark Bot Bridge",
   "version": "0.1.0",
-  "description": "Bridge one or more Feishu/Lark self-built bots over persistent WebSocket to local Orca Bots with exempt groups, thread session reuse, and 14 Feishu MCP tools.",
+  "description": "Bridge one or more Feishu/Lark self-built bots over persistent WebSocket to local Orca Bots with strictly ordered inbound image/file viewing, exempt groups, thread session reuse, and 21 Feishu MCP tools.",
   "repository": "https://github.com/aliuda/orca-lark-bot",
   "license": "MIT",
   "engines": {
